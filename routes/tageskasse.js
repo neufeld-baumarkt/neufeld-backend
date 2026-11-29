@@ -1,3 +1,4 @@
+const { issueCoinCountWindow, verifyCoinCountWindow, loadCoinPickupBalance } = require('../lib/coinPickupBalance');
 const express = require('express');
 const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
@@ -9,7 +10,7 @@ const { cumulativeBabTotalCents, validateCashClosing, validateCumulativeBabCheck
 const { validateCashCorrection } = require('../lib/cashCorrectionPolicy');
 const { requireOpeningReplacement } = require('../lib/cashDrawerSessionPolicy');
 const { buildBabReport, calculateBusinessDayTotals, validateBusinessDayFinalization, normalizeV2FinalizationMetadata } = require('../lib/cashBusinessDayPolicy');
-const { participantLabels, validateSafeCountPayload, validateSafeCountType } = require('../lib/cashSafePolicy');
+const { calculateSafeTotal, participantLabels, validateSafeCountPayload, validateSafeCountType } = require('../lib/cashSafePolicy');
 const { canCorrectCashClosing, canUseCashModule, isCentralRole, resolveCashBranch } = require('../lib/cashModuleAccess');
 const { normalizeCashBusinessDate, resolveCashBusinessDate } = require('../lib/cashBusinessDatePolicy');
 const { visibleCashEmployees } = require('../lib/cashEmployeeVisibility');
@@ -502,10 +503,13 @@ router.get('/safe-counts/latest-rolls', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   try {
     const branch = await resolveBranch(pool, req);
-    const { rows } = await pool.query(`SELECT NULLIF(coin_roll_counts, '{}'::jsonb) AS counts
-      FROM core.cash_safe_counts
-      WHERE branch_id=$1 AND status='completed'
-      ORDER BY business_date DESC, completed_at DESC, id DESC LIMIT 1`, [branch.id]);
+    const { rows } = await pool.query(`SELECT counts FROM (
+        SELECT NULLIF(coin_roll_counts,'{}'::jsonb) AS counts,business_date,completed_at AS measured_at
+        FROM core.cash_safe_counts WHERE branch_id=$1 AND status='completed'
+        UNION ALL
+        SELECT count_details->'coinRollCounts',business_date,counted_at FROM core.cash_coin_pickups
+        WHERE branch_id=$1 AND counted_total_cents=expected_total_cents
+      ) snapshots ORDER BY business_date DESC, measured_at DESC LIMIT 1`, [branch.id]);
     return res.json({ counts: rows[0]?.counts ?? null });
   } catch (error) {
     console.error('GET /api/tageskasse/safe-counts/latest-rolls Fehler:', error.code || error.statusCode);
@@ -773,6 +777,32 @@ router.get('/deposit-receipts/open', async (req, res) => {
   }
 });
 
+async function insertReceipt(client, branch, values, employee, secondEmployee) {
+    const result = await client.query(`INSERT INTO core.cash_deposit_receipts
+      (branch_id,deposit_date,deposit_time,transaction_number,terminal_number,purpose,
+       banknote_counts,receipt_total_cents,ocr_confidence,archive_mode,
+       confirmed_by_pin_id,confirmed_by_name,second_confirmed_by_pin_id,second_confirmed_by_name,image_retained)
+      VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,'manual_onedrive',$10,$11,$12,$13,false)
+      RETURNING id,deposit_date,deposit_time,transaction_number,terminal_number,purpose,
+        banknote_counts,receipt_total_cents,ocr_confidence,archive_mode,
+        confirmed_by_name,second_confirmed_by_name,confirmed_at,image_retained`, [
+      branch.id,
+      values.depositDate,
+      values.depositTime,
+      values.transactionNumber,
+      values.terminalNumber,
+      values.purpose,
+      JSON.stringify(values.banknoteCounts),
+      values.receiptTotalCents,
+      values.ocrConfidence,
+      employee.id,
+      employee.name,
+      secondEmployee.id,
+      secondEmployee.name,
+    ]);
+    return result.rows[0];
+}
+
 router.post('/deposit-receipts/confirm', async (req, res) => {
   if (!canUseCashModule(req.user)) {
     return res.status(403).json({ message:'Die Tageskassenabrechnung ist für diesen Benutzer nicht freigegeben.' });
@@ -814,31 +844,10 @@ router.post('/deposit-receipts/confirm', async (req, res) => {
     if (expectedTotalCents !== validation.normalized.receiptTotalCents) {
       throw Object.assign(new Error('Belegsumme und ausgewählte Tagesabschlüsse stimmen nicht überein.'), { statusCode:409 });
     }
-    const receipt = await client.query(`INSERT INTO core.cash_deposit_receipts
-      (branch_id,deposit_date,deposit_time,transaction_number,terminal_number,purpose,
-       banknote_counts,receipt_total_cents,ocr_confidence,archive_mode,
-       confirmed_by_pin_id,confirmed_by_name,second_confirmed_by_pin_id,second_confirmed_by_name,image_retained)
-      VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,'manual_onedrive',$10,$11,$12,$13,false)
-      RETURNING id,deposit_date,deposit_time,transaction_number,terminal_number,purpose,
-        banknote_counts,receipt_total_cents,ocr_confidence,archive_mode,
-        confirmed_by_name,second_confirmed_by_name,confirmed_at,image_retained`, [
-      branch.id,
-      validation.normalized.depositDate,
-      validation.normalized.depositTime,
-      validation.normalized.transactionNumber,
-      validation.normalized.terminalNumber,
-      validation.normalized.purpose,
-      JSON.stringify(validation.normalized.banknoteCounts),
-      validation.normalized.receiptTotalCents,
-      validation.normalized.ocrConfidence,
-      employee.id,
-      employee.name,
-      secondEmployee.id,
-      secondEmployee.name,
-    ]);
+    const receipt = await insertReceipt(client, branch, validation.normalized, employee, secondEmployee);
     for (const id of ids) {
       await client.query(`INSERT INTO core.cash_deposit_receipt_business_days (receipt_id,business_day_id)
-        VALUES ($1,$2)`, [receipt.rows[0].id,id]);
+        VALUES ($1,$2)`, [receipt.id,id]);
     }
     await client.query(`UPDATE core.filiale_pins
       SET failed_attempts=0,locked_until=NULL,last_failed_at=NULL,last_used_at=NOW()
@@ -846,7 +855,7 @@ router.post('/deposit-receipts/confirm', async (req, res) => {
     await client.query('COMMIT');
     clearPinAttempts(req);
     return res.status(201).json({
-      receipt:receipt.rows[0],
+      receipt:receipt,
       closings:days.rows.map((row) => ({
         id:Number(row.id),
         businessDate:row.business_date,
@@ -1194,6 +1203,7 @@ router.post('/closings', async (req, res) => {
     const branch = await resolveBranch(client, req);
     const businessDate = resolveCashBusinessDate(req);
     await ensureBusinessDayOpen(client, branch.id, businessDate);
+    await client.query('SELECT pg_advisory_xact_lock($1,$2)', [branch.id,424242]);
     await client.query('SELECT pg_advisory_xact_lock($1,$2)', [branch.id,0]);
     const responsibleEmployeePinId = Number(req.body?.responsibleEmployeeId);
     if (!Number.isInteger(responsibleEmployeePinId) || responsibleEmployeePinId <= 0) throw Object.assign(new Error('Bitte wähle den verantwortlichen Kassierer aus.'), { statusCode:400 });
@@ -1243,9 +1253,9 @@ router.post('/closings', async (req, res) => {
        opening_present,proceeded_without_opening,counted_total_cents,full_counts,retained_coin_cents,
        loose_change_cents,retained_note_counts,bank_note_counts,bank_amount_cents,eurocontrol_total_cents,
        difference_cents,notification_required,notification_confirmed,recount_attempts,resolved,status,created_by_user_id,
-       bab_running_expected_cents,bab_running_eurocontrol_cents,bab_running_difference_cents,bab_running_matches)
+       bab_running_expected_cents,bab_running_eurocontrol_cents,bab_running_difference_cents,bab_running_matches,closed_at)
       VALUES ($1,$23,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11,$12,
-        $13::jsonb,$14::jsonb,$15,$16,$17,$18,$19,$20::jsonb,$21,'closed',$22,$24,$25,$26,$27)
+        $13::jsonb,$14::jsonb,$15,$16,$17,$18,$19,$20::jsonb,$21,'closed',$22,$24,$25,$26,$27,clock_timestamp())
       RETURNING id,business_date,closed_at`, [
       branch.id, checked.drawerNumber, responsibleEmployeePinId, closedByPinId, opening?.id || null,
       opening ? Number(opening.opening_balance_cents) : 25000, Boolean(opening), !opening,
@@ -1339,6 +1349,143 @@ router.post('/closings/:id/corrections', async (req, res) => {
     await client.query('ROLLBACK').catch(()=>{});
     console.error('POST /api/tageskasse/closings/:id/corrections Fehler:', error);
     return res.status(error.statusCode || 500).json({ message:error.statusCode ? error.message : 'Die Korrektur konnte nicht gespeichert werden.' });
+  } finally { client.release(); }
+});
+
+function problem(message, statusCode = 400) {
+  return Object.assign(new Error(message), { statusCode });
+}
+
+function sendError(res, error, fallback) {
+  if (error.code === '23505') return res.status(409).json({ message:'Dieser Beleg wurde bereits erfasst.' });
+  if (!error.statusCode) console.error(fallback, error.code);
+  return res.status(error.statusCode || 500).json({ message:error.statusCode ? error.message : fallback });
+}
+
+async function coinPickupContext(client, req) {
+  const branch = await resolveBranch(client, req);
+  return { branchId:Number(branch.id), businessDate:resolveCashBusinessDate(req) };
+}
+
+router.get('/coin-pickups/context', async (req, res) => {
+  try {
+    const ctx = await coinPickupContext(pool, req);
+    const { rows: [settings] } = await pool.query(
+      'SELECT fixed_drawer_cents,little_bertha_cents FROM core.cash_safe_settings WHERE branch_id=$1', [ctx.branchId]
+    );
+    if (!settings) throw problem('Der Tresor-Grundbestand ist nicht eingerichtet.', 409);
+    return res.json({
+      fixedDrawerCents: Number(settings.fixed_drawer_cents),
+      littleBerthaCents: Number(settings.little_bertha_cents),
+      countWindow: issueCoinCountWindow(ctx),
+    });
+  } catch (error) { return sendError(res, error, 'Tresorkontext konnte nicht geladen werden.'); }
+});
+
+function coinPickupJson(row) {
+  const countedTotalCents = Number(row.counted_total_cents);
+  const expectedTotalCents = row.expected_total_cents == null ? null : Number(row.expected_total_cents);
+  return {
+    id: row.id,
+    businessDate: normalizeCashBusinessDate(row.business_date),
+    countedAt: row.counted_at,
+    countedTotalCents,
+    expectedTotalCents,
+    differenceCents: expectedTotalCents == null ? null : countedTotalCents - expectedTotalCents,
+    verified: expectedTotalCents === countedTotalCents,
+    baseline: row.baseline,
+    movements: row.movements,
+    count: row.count_details,
+    receipt: {
+      depositDate: normalizeCashBusinessDate(row.deposit_date),
+      depositTime: String(row.deposit_time).slice(0, 5),
+      terminalNumber: row.terminal_number,
+      transactionNumber: row.transaction_number,
+      totalCents: Number(row.receipt_total_cents),
+      reviewers: [row.confirmed_by_name, row.second_confirmed_by_name],
+    },
+  };
+}
+
+router.get('/coin-pickups', async (req, res) => {
+  try {
+    const branch = await resolveBranch(pool, req);
+    const { rows } = await pool.query(`SELECT p.*,r.deposit_date,r.deposit_time,r.terminal_number,
+        r.transaction_number,r.receipt_total_cents,r.confirmed_by_name,r.second_confirmed_by_name
+      FROM core.cash_coin_pickups p
+      JOIN core.cash_deposit_receipts r ON r.id=p.receipt_id
+      WHERE p.branch_id=$1
+      ORDER BY p.counted_at DESC,p.id DESC`, [branch.id]);
+    return res.json({ reports: rows.map(coinPickupJson) });
+  } catch (error) { return sendError(res, error, 'Kleingeldberichte konnten nicht geladen werden.'); }
+});
+
+async function prepareCoinPickup(client, ctx, body, receipt) {
+  if (!verifyCoinCountWindow(ctx, body.countWindow)) throw problem('Bitte die Tresorzählung neu starten.', 409);
+  const countedAt = body.countWindow.countedAt;
+  if (!Number.isSafeInteger(body.count?.looseMoneyCents) || body.count.looseMoneyCents < 0) {
+    throw problem('Bitte loses Geld eingeben.');
+  }
+  const { rows: [settings] } = await client.query(
+    'SELECT fixed_drawer_cents,little_bertha_cents FROM core.cash_safe_settings WHERE branch_id=$1', [ctx.branchId]
+  );
+  if (!settings) throw problem('Der Tresor-Grundbestand ist nicht eingerichtet.', 409);
+  const count = calculateSafeTotal({
+    fixedDrawerCents: settings.fixed_drawer_cents,
+    littleBerthaCents: settings.little_bertha_cents,
+    looseMoneyCents: body.count.looseMoneyCents,
+    coinRollCounts: body.count.rollCounts,
+    banknoteCounts: body.count.noteCounts,
+  });
+  if (!Number.isSafeInteger(count.countedTotalCents)) throw problem('Der Tresorbestand ist ungültig.');
+  const balance = await loadCoinPickupBalance(client, ctx, receipt, countedAt);
+  if (!balance.receiptBeforeCount) throw problem('Der Beleg muss vor Beginn der Tresorzählung ausgestellt worden sein.', 409);
+  if (balance.changedAfterCountStarted) throw problem('Der Tresorstand wurde inzwischen verändert. Bitte startet die Zählung neu.', 409);
+  return { count, balance, countedAt };
+}
+
+router.post('/coin-pickups/preview', async (req, res) => {
+  const body = req.body || {};
+  const validation = validateDepositReceipt(body.receipt || {});
+  if (validation.errors.length) return res.status(400).json({ message: validation.errors.join(' ') });
+  try {
+    const ctx = await coinPickupContext(pool, req);
+    const { count, balance } = await prepareCoinPickup(pool, ctx, body, validation.normalized);
+    return res.json({ countedTotalCents: count.countedTotalCents, expectedTotalCents: balance.expectedTotalCents });
+  } catch (error) { return sendError(res, error, 'Tresorbestand konnte nicht abgeglichen werden.'); }
+});
+
+router.post('/coin-pickups', async (req, res) => {
+  const body = req.body || {};
+  const validation = validateDepositReceipt(body.receipt || {});
+  if (validation.errors.length) return res.status(400).json({ message: validation.errors.join(' ') });
+  if (!/^\d{4}$/.test(String(body.receipt?.pin || '')) || !/^\d{4}$/.test(String(body.receipt?.secondPin || ''))) {
+    return res.status(400).json({ message: 'Bitte beide persönlichen PINs eingeben.' });
+  }
+  if (!consumePinAttempt(req)) return res.status(429).json({ message: 'Zu viele PIN-Versuche. Bitte 15 Minuten warten.' });
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const ctx = await coinPickupContext(client, req);
+    const employee = await verifyReceiptEmployee(client, body.receipt.pin);
+    const secondEmployee = await verifyReceiptEmployee(client, body.receipt.secondPin);
+    if (employee.id === secondEmployee.id) throw problem('Es müssen zwei unterschiedliche Personen bestätigen.');
+    await client.query('SELECT pg_advisory_xact_lock($1,$2)', [ctx.branchId,424242]);
+    const { count, balance, countedAt } = await prepareCoinPickup(client, ctx, body, validation.normalized);
+    const receipt = await insertReceipt(client, { id:ctx.branchId }, validation.normalized, employee, secondEmployee);
+    const { rows: [pickup] } = await client.query(`INSERT INTO core.cash_coin_pickups
+      (branch_id,business_date,receipt_id,counted_at,count_details,counted_total_cents,baseline,movements,expected_total_cents,created_by_user_id)
+      VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7::jsonb,$8::jsonb,$9,$10) RETURNING *`, [
+      ctx.branchId, ctx.businessDate, receipt.id, countedAt, count, count.countedTotalCents,
+      balance.baseline, JSON.stringify(balance.movements), balance.expectedTotalCents, req.user.id,
+    ]);
+    await client.query('UPDATE core.filiale_pins SET failed_attempts=0,locked_until=NULL,last_failed_at=NULL,last_used_at=NOW() WHERE id=ANY($1::bigint[])', [[employee.id, secondEmployee.id]]);
+    await client.query('COMMIT');
+    clearPinAttempts(req);
+    return res.status(201).json({ report: coinPickupJson({ ...receipt, ...pickup }) });
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    return sendError(res, error, 'Kleingeldabholung konnte nicht gespeichert werden.');
   } finally { client.release(); }
 });
 
