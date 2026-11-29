@@ -5,7 +5,7 @@ const jwt = require('jsonwebtoken');
 const pool = require('../db');
 const verifyToken = require('../middleware/verifyToken');
 const { findActivePinMatches } = require('../lib/employeePinIdentity');
-const { validateOpeningCount } = require('../lib/cashOpeningPolicy');
+const { evaluateOpeningCoins, validateOpeningCount } = require('../lib/cashOpeningPolicy');
 const { cumulativeBabTotalCents, validateCashClosing, validateCumulativeBabCheck } = require('../lib/cashClosingPolicy');
 const { validateCashCorrection } = require('../lib/cashCorrectionPolicy');
 const { requireOpeningReplacement } = require('../lib/cashDrawerSessionPolicy');
@@ -103,7 +103,7 @@ async function ensureBusinessDayOpen(client, branchId, businessDate = null) {
 }
 
 async function loadImmediatePreviousClosing(client, branchId, drawerNumber, businessDate) {
-  const result = await client.query(`SELECT id,branch_id,drawer_number,difference_cents,resolved,status,closed_at
+  const result = await client.query(`SELECT id,branch_id,drawer_number,difference_cents,resolved,status,closed_at,retained_coin_cents
     FROM core.cash_drawer_closings
     WHERE branch_id=$1 AND drawer_number=$2 AND status='closed' AND business_date<=$3
     ORDER BY business_date DESC,closed_at DESC,id DESC LIMIT 1`, [branchId, drawerNumber, businessDate]);
@@ -225,7 +225,12 @@ router.post('/calculations/opening', async (req,res)=>{
     const previousClosing=[1,2].includes(drawerNumber)
       ? await loadImmediatePreviousClosing(pool,branch.id,drawerNumber,businessDate)
       : null;
-    return res.json({ calculation:openingPreview({ ...req.body,branchId:branch.id,drawerNumber,previousClosing }) });
+    const calculation = openingPreview({ ...req.body,branchId:branch.id,drawerNumber,previousClosing });
+    if (req.body?.checkCoinBalance === true && calculation.countedCents > 0 && [1,2].includes(drawerNumber)) {
+      verifyPinProof(req.body?.proofToken, branch.id);
+      calculation.coinWarning = evaluateOpeningCoins(req.body.counts, previousClosing);
+    }
+    return res.json({ calculation });
   } catch(error){return res.status(error.statusCode||400).json({message:error.message||'Die Einzählung konnte nicht berechnet werden.'});}
 });
 
@@ -1107,6 +1112,13 @@ router.post('/opening-counts', async (req, res) => {
     const checked = validateOpeningCount(preparedInput, previousClosing, branch.id);
     const firstEmployee = checked.attempts[0];
     const finalEmployee = checked.attempts.at(-1);
+    const coinWarning = evaluateOpeningCoins(finalEmployee.counts, previousClosing);
+    if (coinWarning) {
+      finalEmployee.coinWarning = {
+        ...coinWarning,
+        acknowledged: req.body?.acknowledgedCoinWarning === coinWarning.reason,
+      };
+    }
     if (replacedOpeningId) {
       await client.query(`UPDATE core.cash_drawer_opening_counts
         SET lifecycle_status='replaced',ended_at=NOW()
@@ -1134,7 +1146,7 @@ router.post('/opening-counts', async (req, res) => {
       employee: { id: firstEmployee.employeePinId, name: firstEmployee.employeeName },
       openingBalanceCents: checked.openingBalanceCents, openingDifferenceCents: checked.openingDifferenceCents,
       carryoverDecision: checked.carryoverDecision, previousClosingId: checked.previousClosingId,
-      lifecycleStatus:'active', replacedOpeningId,
+      lifecycleStatus:'active', replacedOpeningId, coinWarning: finalEmployee.coinWarning ?? null,
     } });
   } catch (error) {
     await client.query('ROLLBACK').catch(() => {});
