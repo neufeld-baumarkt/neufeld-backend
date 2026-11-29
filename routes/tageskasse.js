@@ -1,3 +1,4 @@
+const { banknoteTotal, bankReleaseDetails, independentRecountDetails, mayOverrideBankControl } = require('../lib/cashControlPolicy');
 const { issueCoinCountWindow, verifyCoinCountWindow, loadCoinPickupBalance } = require('../lib/coinPickupBalance');
 const express = require('express');
 const bcrypt = require('bcrypt');
@@ -714,8 +715,13 @@ router.post('/day-close/finalize', async (req, res) => {
     const finalizedAt = new Date().toISOString();
     const eurocontrolCashTotalCents = metadata.dailyMetrics?.eurocontrolBankCents ?? req.body.eurocontrolCashTotalCents;
     const babReport = buildBabReport(context.totals, eurocontrolCashTotalCents);
+    const depositSafeOpened = req.body?.depositSafeOpened === true
+      && req.body?.bankPayoutConfirmed === true
+      && req.body?.physicalBanknoteCounts != null
+      && banknoteTotal(req.body.physicalBanknoteCounts) === babReport.bookedCents;
     const report = {
       branch:branch.name, businessDate:context.businessDate, finalizedAt,
+      depositSafeOpened,
       workflowVersion:metadata.workflowVersion,
       dailyMetrics:metadata.dailyMetrics,
       babReconciliation:null,
@@ -1499,6 +1505,118 @@ router.post('/coin-pickups', async (req, res) => {
     await client.query('ROLLBACK').catch(() => {});
     return sendError(res, error, 'Kleingeldabholung konnte nicht gespeichert werden.');
   } finally { client.release(); }
+});
+
+const validCashDayId = (value) => /^[1-9][0-9]{0,17}$/.test(String(value));
+
+function bankReleaseDay(row) {
+  return {
+    id:String(row.id), businessDate:normalizeCashBusinessDate(row.business_date),
+    access:row.final_report?.depositSafeOpened ?? null,
+    bookedCents:row.final_report?.babReport?.bookedCents ?? null,
+    release:row.release_details ? { ...row.release_details, createdAt:row.released_at } : null,
+  };
+}
+
+async function loadBankReleaseDay(queryable, branchId, dayId) {
+  if (!validCashDayId(dayId)) throw problem('Der Geschäftstag ist ungültig.');
+  const { rows:[row] } = await queryable.query(`SELECT d.id,d.business_date,d.final_report,
+    r.details AS release_details,r.created_at AS released_at
+    FROM core.cash_business_days d LEFT JOIN core.cash_bank_releases r ON r.business_day_id=d.id
+    WHERE d.branch_id=$1 AND d.id=$2 AND d.status='finalized'`, [branchId, dayId]);
+  if (!row) throw problem('Der abgeschlossene Geschäftstag wurde nicht gefunden.', 404);
+  const closings = Array.isArray(row.final_report?.closings) ? row.final_report.closings : [];
+  return { ...bankReleaseDay(row), closings:closings.map((item) => ({
+    id:String(item.id), drawerNumber:item.drawerNumber, expectedCents:Number(item.bankAmountCents), closedAt:item.closedAt,
+  })) };
+}
+
+router.get('/bank-releases', async (req, res) => {
+  try {
+    const branch = await resolveBranch(pool, req);
+    const { rows } = await pool.query(`SELECT d.id,d.business_date,
+        jsonb_build_object('depositSafeOpened',d.final_report->'depositSafeOpened',
+          'babReport',jsonb_build_object('bookedCents',d.final_report->'babReport'->'bookedCents')) AS final_report,
+        r.details AS release_details,r.created_at AS released_at
+      FROM core.cash_business_days d LEFT JOIN core.cash_bank_releases r ON r.business_day_id=d.id
+      WHERE d.branch_id=$1 AND d.status='finalized' ORDER BY d.business_date DESC`, [branch.id]);
+    res.setHeader('Cache-Control','no-store');
+    return res.json({ days:rows.map(bankReleaseDay), canOverride:mayOverrideBankControl(req.user) });
+  } catch (error) { return sendError(res, error, 'Bankfreigaben konnten nicht geladen werden.'); }
+});
+
+router.get('/bank-releases/:dayId', async (req, res) => {
+  try {
+    const branch = await resolveBranch(pool, req);
+    res.setHeader('Cache-Control','no-store');
+    return res.json(await loadBankReleaseDay(pool, branch.id, req.params.dayId));
+  } catch (error) { return sendError(res, error, 'Einzelabrechnungen konnten nicht geladen werden.'); }
+});
+
+router.post('/bank-releases/:dayId', async (req, res) => {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const branch = await resolveBranch(client, req);
+    if (!validCashDayId(req.params.dayId)) throw problem('Der Geschäftstag ist ungültig.');
+    const lock = await client.query(`SELECT id FROM core.cash_business_days
+      WHERE id=$1 AND branch_id=$2 AND status='finalized' FOR UPDATE`, [req.params.dayId, branch.id]);
+    if (!lock.rowCount) throw problem('Der abgeschlossene Geschäftstag wurde nicht gefunden.', 404);
+    const day = await loadBankReleaseDay(client, branch.id, req.params.dayId);
+    if (day.release) {
+      await client.query('COMMIT');
+      return res.json({ release:day.release });
+    }
+    const details = { ...bankReleaseDetails(day, req.body ?? {}, req.user), releasedBy:req.user.name };
+    const { rows:[entry] } = await client.query(`INSERT INTO core.cash_bank_releases
+      (business_day_id,released_by_user_id,details) VALUES ($1,$2,$3::jsonb) RETURNING created_at`,
+    [day.id, req.user.id, JSON.stringify(details)]);
+    await client.query('COMMIT');
+    return res.status(201).json({ release:{ ...details, createdAt:entry.created_at } });
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    return sendError(res, error, 'Bankfreigabe konnte nicht gespeichert werden.');
+  } finally { client.release(); }
+});
+
+router.get('/independent-recounts/context', async (req, res) => {
+  try {
+    const branch = await resolveBranch(pool, req);
+    const { rows:[settings] } = await pool.query(`SELECT fixed_drawer_cents,little_bertha_cents
+      FROM core.cash_safe_settings WHERE branch_id=$1`, [branch.id]);
+    if (!settings) throw problem('Der Tresor-Grundbestand ist nicht eingerichtet.', 409);
+    res.setHeader('Cache-Control','no-store');
+    return res.json({ settings:{
+      fixedDrawerCents:Number(settings.fixed_drawer_cents),
+      littleBerthaCents:Number(settings.little_bertha_cents),
+    } });
+  } catch (error) { return sendError(res, error, 'Tresorkontext konnte nicht geladen werden.'); }
+});
+
+router.get('/independent-recounts', async (req, res) => {
+  try {
+    const branch = await resolveBranch(pool, req);
+    const { rows } = await pool.query(`SELECT id,business_date,counted_by_name,details,created_at
+      FROM core.cash_independent_recounts WHERE branch_id=$1 ORDER BY created_at DESC,id DESC`, [branch.id]);
+    res.setHeader('Cache-Control','no-store');
+    return res.json({ reports:rows });
+  } catch (error) { return sendError(res, error, 'Nachzählungen konnten nicht geladen werden.'); }
+});
+
+router.post('/independent-recounts', async (req, res) => {
+  try {
+    const branch = await resolveBranch(pool, req);
+    const businessDate = resolveCashBusinessDate(req);
+    const { rows:[settings] } = await pool.query(`SELECT fixed_drawer_cents,little_bertha_cents
+      FROM core.cash_safe_settings WHERE branch_id=$1`, [branch.id]);
+    if (!settings) throw problem('Der Tresor-Grundbestand ist nicht eingerichtet.', 409);
+    const details = independentRecountDetails(req.body ?? {}, settings);
+    const { rows:[report] } = await pool.query(`INSERT INTO core.cash_independent_recounts
+      (branch_id,business_date,counted_by_user_id,counted_by_name,details)
+      VALUES ($1,$2,$3,$4,$5::jsonb) RETURNING id,business_date,counted_by_name,details,created_at`,
+    [branch.id,businessDate,req.user.id,req.user.name,JSON.stringify(details)]);
+    return res.status(201).json({ report });
+  } catch (error) { return sendError(res, error, 'Nachzählung konnte nicht gespeichert werden.'); }
 });
 
 module.exports = router;
