@@ -2,6 +2,7 @@ const { depositSafeOpened: storedDepositSafeOpened, pendingSafeBagControl, pendi
 const { blindDepositDays, banknoteTotal, bankReleaseDetails, independentRecountDetails, mayOverrideBankControl } = require('../lib/cashControlPolicy');
 const { issueCoinCountWindow, verifyCoinCountWindow, loadCoinPickupBalance } = require('../lib/coinPickupBalance');
 const express = require('express');
+const { mayResolveSafeDifference, resolutionValues } = require('../lib/safeDifferencePolicy');
 const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
 const pool = require('../db');
@@ -290,6 +291,8 @@ function safeCountJson(row) {
     banknoteTotalCents:Number(row.banknote_total_cents || 0),
     countedTotalCents:Number(row.counted_total_cents), differenceCents:row.eurocontrol_total_cents == null ? null : Number(row.difference_cents),
     eurocontrolTotalCents:row.eurocontrol_total_cents == null ? null : Number(row.eurocontrol_total_cents),
+    effectiveTargetCents:row.effective_target_cents == null ? null : Number(row.effective_target_cents),
+    denominationsCurrent:row.denominations_current !== false,
     status:row.status, completedAt:row.completed_at,
   };
 }
@@ -297,8 +300,11 @@ function safeCountJson(row) {
 async function loadSafeContext(client, branchId, countType, businessDate) {
   const settings = await client.query(`SELECT fixed_drawer_cents,little_bertha_cents FROM core.cash_safe_settings WHERE branch_id=$1`, [branchId]);
   if (!settings.rows[0]) throw Object.assign(new Error('Für diese Filiale ist noch kein Tresor-Standardbestand hinterlegt.'), { statusCode:409 });
-  const previous = await client.query(`SELECT c.*,counter.display_name AS counter_name,recorder.display_name AS recorder_name
+  const previous = await client.query(`SELECT c.*,counter.display_name AS counter_name,recorder.display_name AS recorder_name,
+    COALESCE(r.target_cents,c.eurocontrol_total_cents) AS effective_target_cents,
+    COALESCE(r.actual_cents,c.counted_total_cents)=c.counted_total_cents AS denominations_current
     FROM core.cash_safe_counts c
+    LEFT JOIN core.cash_safe_difference_resolutions r ON r.safe_count_id=c.id
     JOIN core.filiale_pins counter ON counter.id=c.counter_pin_id
     JOIN core.filiale_pins recorder ON recorder.id=c.recorder_pin_id
     WHERE c.branch_id=$1 AND c.count_type='closing'
@@ -307,7 +313,7 @@ async function loadSafeContext(client, branchId, countType, businessDate) {
       AND c.id=(
         SELECT (day.final_report->'finalSafeCount'->>'id')::bigint
         FROM core.cash_business_days day
-        WHERE day.branch_id=$1 AND day.business_date<$2
+        WHERE day.branch_id=$1 AND day.business_date<$2 AND day.status='finalized'
         ORDER BY day.business_date DESC LIMIT 1
       )
     ORDER BY c.business_date DESC,c.completed_at DESC,c.id DESC LIMIT 1`, [branchId,businessDate]);
@@ -328,20 +334,27 @@ async function loadBusinessDayCloseContext(client, branch, businessDay) {
   const date = businessDay.business_date;
   const [settingsResult, baseSafeResult, finalSafeResult, safeChecksResult] = await Promise.all([
     client.query('SELECT standard_balance_cents FROM core.cash_safe_settings WHERE branch_id=$1', [branch.id]),
-    client.query(`SELECT c.*,counter.display_name AS counter_name,recorder.display_name AS recorder_name
+    client.query(`SELECT c.*,counter.display_name AS counter_name,recorder.display_name AS recorder_name,
+      COALESCE(r.target_cents,c.eurocontrol_total_cents) AS effective_target_cents
       FROM core.cash_safe_counts c
+      LEFT JOIN core.cash_safe_difference_resolutions r ON r.safe_count_id=c.id
       JOIN core.filiale_pins counter ON counter.id=c.counter_pin_id
       JOIN core.filiale_pins recorder ON recorder.id=c.recorder_pin_id
-      WHERE c.branch_id=$1 AND ((c.business_date<$2 AND c.count_type='closing') OR (c.business_date=$2 AND c.count_type='morning'))
-      ORDER BY c.business_date DESC,c.completed_at DESC,c.id DESC LIMIT 1`, [branch.id,date]),
+      WHERE c.branch_id=$1 AND ((c.business_date<$2 AND c.count_type='closing' AND EXISTS (
+        SELECT 1 FROM core.cash_business_days d WHERE d.branch_id=c.branch_id AND d.business_date=c.business_date
+          AND d.status='finalized' AND d.final_report->'finalSafeCount'->>'id'=c.id::text
+      )) OR (c.business_date=$2 AND c.count_type IN ('morning','handover')))
+      ORDER BY c.business_date DESC,(c.count_type='handover') DESC,c.completed_at DESC,c.id DESC LIMIT 1`, [branch.id,date]),
     client.query(`SELECT c.*,counter.display_name AS counter_name,recorder.display_name AS recorder_name
       FROM core.cash_safe_counts c
       JOIN core.filiale_pins counter ON counter.id=c.counter_pin_id
       JOIN core.filiale_pins recorder ON recorder.id=c.recorder_pin_id
       WHERE c.branch_id=$1 AND c.business_date=$2 AND c.count_type='closing'
       ORDER BY c.completed_at DESC,c.id DESC LIMIT 1`, [branch.id,date]),
-    client.query(`SELECT count_type,completed_at FROM core.cash_safe_counts
-      WHERE branch_id=$1 AND business_date=$2 AND status='completed' AND count_type IN ('morning','handover')`, [branch.id,date]),
+    client.query(`SELECT c.count_type,c.completed_at,
+      (COALESCE(c.difference_cents<>0,false) AND c.eurocontrol_total_cents IS NOT NULL AND r.safe_count_id IS NULL) AS unresolved_difference
+      FROM core.cash_safe_counts c LEFT JOIN core.cash_safe_difference_resolutions r ON r.safe_count_id=c.id
+      WHERE c.branch_id=$1 AND c.business_date=$2 AND c.status='completed' AND c.count_type IN ('morning','handover')`, [branch.id,date]),
   ]);
   const baseSafe = baseSafeResult.rows[0] || null;
   const [closingResult, openingResult, looseResult, lastCashResult] = await Promise.all([
@@ -377,7 +390,7 @@ async function loadBusinessDayCloseContext(client, branch, businessDay) {
   const totals = calculateBusinessDayTotals({
     closings,
     standardBalanceCents,
-    baseSafeCountCents:baseSafe ? Number(baseSafe.counted_total_cents) : standardBalanceCents,
+    baseSafeCountCents:baseSafe?.effective_target_cents == null ? standardBalanceCents : Number(baseSafe.effective_target_cents),
     looseAfterBaseCents:Number(looseResult.rows[0]?.total || 0),
   });
   const latestCashAt = lastCashResult.rows[0]?.latest || null;
@@ -386,13 +399,14 @@ async function loadBusinessDayCloseContext(client, branch, businessDay) {
     branch:branch.name, businessDate:date, businessDayStatus:businessDay.status,
     closings, openings,
     missingSafeChecks:missingSafeChecks(safeChecksResult.rows),
+    openSafeDifference:safeChecksResult.rows.some(row => row.unresolved_difference),
     activeOpenings:openings.filter((item)=>item.lifecycleStatus==='active'),
     replacedOpenings:openings.filter((item)=>item.lifecycleStatus==='replaced'),
     baseSafeCount:baseSafe ? safeCountJson(baseSafe) : null,
     finalSafeCount,
     finalSafeCountIsCurrent:Boolean(finalSafeCount && (!latestCashAt || new Date(finalSafeCount.completedAt)>=new Date(latestCashAt))),
     latestCashAt,
-    totals,
+    totals:{ ...totals, safeReferenceAvailable:baseSafe?.effective_target_cents != null },
   };
 }
 
@@ -601,7 +615,7 @@ router.post('/safe-counts', async (req, res) => {
     let previousCountId = repeatClosing ? context.existingCount.id : null;
     if (validated.mode === 'confirmation') {
       const previous = context.previousEvening;
-      if (!previous || Number(previous.id) !== Number(req.body?.previousEveningCountId)) {
+      if (!previous || !previous.denominationsCurrent || Number(previous.id) !== Number(req.body?.previousEveningCountId)) {
         throw Object.assign(new Error('Die bestätigte Schlusszählung des Vortags wurde nicht gefunden.'), { statusCode:409 });
       }
       previousEveningCountId = previous.id;
@@ -615,16 +629,21 @@ router.post('/safe-counts', async (req, res) => {
     }
     const labels = participantLabels(countType);
     let handoverSubstitute = null;
+    let handoverTarget = null;
     if (countType === 'handover') {
-      const morning = await client.query(`SELECT counter_pin_id,recorder_pin_id
-        FROM core.cash_safe_counts WHERE branch_id=$1 AND business_date=$2
-        AND count_type='morning' AND status='completed'`, [branch.id,businessDate]);
+      const morning = await client.query(`SELECT c.counter_pin_id,c.recorder_pin_id,
+        COALESCE(r.target_cents,c.eurocontrol_total_cents) AS target_cents
+        FROM core.cash_safe_counts c LEFT JOIN core.cash_safe_difference_resolutions r ON r.safe_count_id=c.id
+        WHERE c.branch_id=$1 AND c.business_date=$2 AND c.count_type='morning' AND c.status='completed'`, [branch.id,businessDate]);
       if (morning.rows[0]) {
-        const { counter_pin_id, recorder_pin_id } = morning.rows[0];
+        const { counter_pin_id, recorder_pin_id, target_cents } = morning.rows[0];
+        handoverTarget = target_cents == null ? null : Number(target_cents);
         handoverSubstitute = ![Number(counter_pin_id), Number(recorder_pin_id)].includes(counterPinId);
       }
     }
-    const legacyDifference = validated.differenceCents ?? 0;
+    const target = countType === 'closing' ? validated.eurocontrolTotalCents
+      : handoverTarget ?? context.previousEvening?.effectiveTargetCents ?? null;
+    const difference = target === null ? null : figures.countedTotalCents - target;
     const result = await client.query(`INSERT INTO core.cash_safe_counts
       (branch_id,count_type,counter_pin_id,recorder_pin_id,previous_count_id,standard_balance_cents,
        base_balance_cents,added_loose_change_cents,balance_before_skim_cents,skimmed_cents,
@@ -636,14 +655,15 @@ router.post('/safe-counts', async (req, res) => {
       RETURNING id,business_date,completed_at`, [
       branch.id,countType,counterPinId,recorderPinId,previousCountId,
       figures.fixedDrawerCents + figures.littleBerthaCents,figures.countedTotalCents,figures.looseMoneyCents,
-      figures.countedTotalCents,0,validated.eurocontrolTotalCents ?? figures.countedTotalCents,
-      figures.countedTotalCents,legacyDifference,JSON.stringify({ rolls:figures.coinRollCounts, notes:figures.banknoteCounts }),req.user.id,
+      figures.countedTotalCents,0,target ?? figures.countedTotalCents,
+      figures.countedTotalCents,difference ?? 0,JSON.stringify({ rolls:figures.coinRollCounts, notes:figures.banknoteCounts }),req.user.id,
       validated.mode,previousEveningCountId,figures.fixedDrawerCents,figures.littleBerthaCents,figures.looseMoneyCents,
       JSON.stringify(figures.coinRollCounts),figures.rollTotalCents,JSON.stringify(figures.banknoteCounts),
-      figures.banknoteTotalCents,validated.eurocontrolTotalCents,labels[0],labels[1],businessDate,handoverSubstitute,
+      figures.banknoteTotalCents,target,labels[0],labels[1],businessDate,handoverSubstitute,
     ]);
     await client.query('COMMIT');
     notifySafeCheckChanged(branch.id, businessDate);
+    if (countType !== 'closing' && difference) notifySafeDifferences(branch.id);
     return res.status(201).json({ safeCount:{
       id:Number(result.rows[0].id), businessDate:result.rows[0].business_date, completedAt:result.rows[0].completed_at,
       branch:branch.name, countType, counter:{id:counterPinId,name:employeeById.get(counterPinId).display_name},
@@ -653,7 +673,7 @@ router.post('/safe-counts', async (req, res) => {
         {id:recorderPinId,name:employeeById.get(recorderPinId).display_name,role:labels[1]},
       ],
       mode:validated.mode,previousEveningCountId,...figures,
-      eurocontrolTotalCents:validated.eurocontrolTotalCents,differenceCents:validated.differenceCents,status:'completed',
+      eurocontrolTotalCents:target,differenceCents:difference,status:'completed',
     } });
   } catch (error) {
     await client.query('ROLLBACK').catch(()=>{});
@@ -699,7 +719,9 @@ router.post('/day-close/finalize', async (req, res) => {
     let metadata;
     try { metadata = normalizeV2FinalizationMetadata(req.body || {}); }
     catch (validationError) { throw Object.assign(validationError, { statusCode:400 }); }
-    const closeException = normalizeCloseException(context.missingSafeChecks, req.body?.closeException, context.finalSafeCount);
+    const expectedSafe = context.totals.safeReferenceAvailable ? context.totals.expectedSafeBalanceCents : null;
+    const closeException = normalizeCloseException(context.missingSafeChecks, req.body?.closeException,
+      context.finalSafeCount, expectedSafe, context.openSafeDifference);
     if (metadata.workflowVersion !== 'v2') {
       throw Object.assign(new Error('Der Tagesabschluss benötigt zwei persönliche PIN-Freigaben.'), { statusCode:409 });
     }
@@ -753,6 +775,7 @@ router.post('/day-close/finalize', async (req, res) => {
     });
     await client.query('COMMIT');
     safeCheckChanges.emit(branch.id);
+    notifySafeDifferences(branch.id);
     return res.status(201).json({ report:result.rows[0].final_report });
   } catch (error) {
     await client.query('ROLLBACK').catch(()=>{});
@@ -1548,6 +1571,84 @@ async function loadBankReleaseDay(queryable, branchId, dayId) {
   if (!row) throw problem('Der abgeschlossene Geschäftstag wurde nicht gefunden.', 404);
   return { ...bankReleaseDay(row), depositCompleted:row.deposit_completed };
 }
+
+function notifySafeDifferences(branchId) {
+  safeCheckChanges.emit('safe-differences');
+  safeCheckChanges.emit(`safe-differences:${branchId}`);
+}
+
+async function safeDifferenceScope(req) {
+  if (mayResolveSafeDifference(req.user)) return { canResolve:true, branchId:null };
+  const branch = await resolveBranch(pool, req);
+  return { canResolve:false, branchId:branch.id };
+}
+
+const safeDifferenceJoin = `JOIN public.filialen f ON f.id=c.branch_id
+  LEFT JOIN core.cash_business_days d ON d.branch_id=c.branch_id AND d.business_date=c.business_date
+    AND d.status='finalized' AND d.final_report->'finalSafeCount'->>'id'=c.id::text`;
+const safeDifferenceCondition = `(
+  (c.eurocontrol_total_cents IS NOT NULL AND c.difference_cents<>0)
+  OR COALESCE(d.close_exception->'projectedDifference'='true'::jsonb,false)
+  OR COALESCE(d.close_exception->'missingEurocontrolTarget'='true'::jsonb,false))
+  AND (c.count_type<>'closing' OR d.id IS NOT NULL)`;
+
+function safeDifferenceError(res, error) {
+  const status = error.statusCode || 500;
+  if (status >= 500) console.error('Tresordifferenz:', error.code || error.message);
+  return res.status(status).json({ message:status >= 500 ? 'Tresordifferenz konnte nicht verarbeitet werden.' : error.message });
+}
+
+router.get('/safe-differences/changes', async (req, res) => {
+  try {
+    const { canResolve, branchId } = await safeDifferenceScope(req);
+    const eventName = canResolve ? 'safe-differences' : `safe-differences:${branchId}`;
+    res.set({ 'Content-Type':'application/x-ndjson; charset=utf-8', 'Cache-Control':'no-store', 'X-Accel-Buffering':'no' });
+    const refresh = () => res.write('{}\n');
+    const heartbeat = setInterval(() => res.write('\n'), 25000);
+    safeCheckChanges.on(eventName, refresh);
+    res.once('close', () => {
+      clearInterval(heartbeat);
+      safeCheckChanges.off(eventName, refresh);
+    });
+    refresh();
+  } catch (error) { return safeDifferenceError(res,error); }
+});
+
+router.get('/safe-differences', async (req, res) => {
+  try {
+    const { canResolve, branchId } = await safeDifferenceScope(req);
+    res.setHeader('Cache-Control','no-store');
+    const { rows } = await pool.query(`SELECT c.id::text AS id,f.name AS branch,
+      TO_CHAR(c.business_date,'YYYY-MM-DD') AS "businessDate",
+      CASE WHEN c.count_type='closing' THEN 'evening' ELSE c.count_type END AS "countType",
+      c.counted_total_cents AS "actualCents",c.eurocontrol_total_cents AS "targetCents",
+      CASE WHEN c.eurocontrol_total_cents IS NOT NULL THEN c.difference_cents END AS "differenceCents",
+      (d.close_exception->>'expectedSafeCents')::integer AS "expectedSafeCents",d.close_exception->>'reason' AS reason
+      FROM core.cash_safe_counts c ${safeDifferenceJoin}
+      LEFT JOIN core.cash_safe_difference_resolutions r ON r.safe_count_id=c.id
+      WHERE ($1::integer IS NULL OR c.branch_id=$1) AND r.safe_count_id IS NULL AND ${safeDifferenceCondition}
+      ORDER BY c.business_date DESC,f.name,c.completed_at DESC`, [branchId]);
+    return res.json({ canResolve, differences:rows });
+  } catch (error) { return safeDifferenceError(res,error); }
+});
+
+router.post('/safe-differences/:id/resolve', async (req, res) => {
+  if (!mayResolveSafeDifference(req.user)) return res.sendStatus(403);
+  if (!validCashDayId(req.params.id)) return res.status(400).json({ message:'Ung�ltige Tresorz�hlung.' });
+  try {
+    const { rows:[count] } = await pool.query(`SELECT c.* FROM core.cash_safe_counts c
+      ${safeDifferenceJoin} WHERE c.id=$1 AND ${safeDifferenceCondition}`, [req.params.id]);
+    if (!count) return res.status(404).json({ message:'Die Tresordifferenz wurde nicht gefunden.' });
+    const { actual, target, reason } = resolutionValues(count, req.body || {});
+    const saved = await pool.query(`INSERT INTO core.cash_safe_difference_resolutions
+      (safe_count_id,actor_user_id,actor_name,actual_cents,target_cents,reason)
+      VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING RETURNING resolved_at`,
+    [count.id,req.user.id,req.user.name,actual,target,reason]);
+    if (!saved.rowCount) return res.status(409).json({ message:'Diese Tresordifferenz wurde bereits gekl�rt.' });
+    notifySafeDifferences(count.branch_id);
+    return res.json({ resolvedAt:saved.rows[0].resolved_at });
+  } catch (error) { return safeDifferenceError(res,error); }
+});
 
 router.get('/bank-releases', async (req, res) => {
   try {
