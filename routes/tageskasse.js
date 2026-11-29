@@ -18,7 +18,8 @@ const { signClosingContext, verifyClosingContext } = require('../lib/cashClosing
 const { normalizeClosePayload, normalizeDraftKey, normalizeDraftPayload, normalizeWorkflowType } = require('../lib/workflowDraftPolicy');
 const { openingPreview, closingPreview, safePreview, dayClosePreview } = require('../lib/cashWorkflowCalculationPolicy');
 const { deleteBusinessDayDrafts, lockDraftBusinessDay } = require('../lib/dayCloseDraft');
-const { matchesCompletedFinalization } = require('../lib/dayCloseFinalizePolicy');
+const { safeCheckChanges, notifySafeCheckChanged } = require('../lib/safeCheckChanges');
+const { matchesCompletedFinalization, missingSafeChecks, normalizeCloseException } = require('../lib/dayCloseFinalizePolicy');
 const { saveWorkflowDraftRevision } = require('../lib/workflowDraftPersistence');
 
 const router = express.Router();
@@ -293,8 +294,14 @@ async function loadSafeContext(client, branchId, countType, businessDate) {
     JOIN core.filiale_pins counter ON counter.id=c.counter_pin_id
     JOIN core.filiale_pins recorder ON recorder.id=c.recorder_pin_id
     WHERE c.branch_id=$1 AND c.count_type='closing'
-      AND c.business_date<$2
+      AND c.business_date<$2 AND c.status='completed'
       AND c.first_employee_role IS NOT NULL
+      AND c.id=(
+        SELECT (day.final_report->'finalSafeCount'->>'id')::bigint
+        FROM core.cash_business_days day
+        WHERE day.branch_id=$1 AND day.business_date<$2
+        ORDER BY day.business_date DESC LIMIT 1
+      )
     ORDER BY c.business_date DESC,c.completed_at DESC,c.id DESC LIMIT 1`, [branchId,businessDate]);
   const existing = await client.query(`SELECT c.*,counter.display_name AS counter_name,recorder.display_name AS recorder_name
     FROM core.cash_safe_counts c
@@ -311,7 +318,7 @@ async function loadSafeContext(client, branchId, countType, businessDate) {
 
 async function loadBusinessDayCloseContext(client, branch, businessDay) {
   const date = businessDay.business_date;
-  const [settingsResult, baseSafeResult, finalSafeResult] = await Promise.all([
+  const [settingsResult, baseSafeResult, finalSafeResult, safeChecksResult] = await Promise.all([
     client.query('SELECT standard_balance_cents FROM core.cash_safe_settings WHERE branch_id=$1', [branch.id]),
     client.query(`SELECT c.*,counter.display_name AS counter_name,recorder.display_name AS recorder_name
       FROM core.cash_safe_counts c
@@ -325,6 +332,8 @@ async function loadBusinessDayCloseContext(client, branch, businessDay) {
       JOIN core.filiale_pins recorder ON recorder.id=c.recorder_pin_id
       WHERE c.branch_id=$1 AND c.business_date=$2 AND c.count_type='closing'
       ORDER BY c.completed_at DESC,c.id DESC LIMIT 1`, [branch.id,date]),
+    client.query(`SELECT count_type,completed_at FROM core.cash_safe_counts
+      WHERE branch_id=$1 AND business_date=$2 AND status='completed' AND count_type IN ('morning','handover')`, [branch.id,date]),
   ]);
   const baseSafe = baseSafeResult.rows[0] || null;
   const [closingResult, openingResult, looseResult, lastCashResult] = await Promise.all([
@@ -368,6 +377,7 @@ async function loadBusinessDayCloseContext(client, branch, businessDay) {
   return {
     branch:branch.name, businessDate:date, businessDayStatus:businessDay.status,
     closings, openings,
+    missingSafeChecks:missingSafeChecks(safeChecksResult.rows),
     activeOpenings:openings.filter((item)=>item.lifecycleStatus==='active'),
     replacedOpenings:openings.filter((item)=>item.lifecycleStatus==='replaced'),
     baseSafeCount:baseSafe ? safeCountJson(baseSafe) : null,
@@ -405,6 +415,85 @@ router.get('/employees', async (req, res) => {
   } catch (error) {
     console.error('GET /api/tageskasse/employees Fehler:', error);
     return res.status(error.statusCode || 500).json({ message: error.statusCode ? error.message : 'Mitarbeiter konnten nicht geladen werden.' });
+  }
+});
+
+router.get('/safe-counts/pending', async (req, res) => {
+  try {
+    const branch = await resolveBranch(pool, req);
+
+    res.set({
+      'Content-Type': 'application/x-ndjson; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      'X-Accel-Buffering': 'no',
+    });
+    res.flushHeaders();
+
+    let timer;
+    let closed = false;
+    let refreshPending = false;
+    let refreshing = false;
+    const heartbeat = setInterval(() => res.write('\n'), 25_000);
+    const refresh = async () => {
+      if (closed) return;
+      if (refreshing) {
+        refreshPending = true;
+        return;
+      }
+      refreshing = true;
+      clearTimeout(timer);
+      try {
+        const { rows: [status] } = await pool.query(`WITH berlin_clock AS (
+          SELECT statement_timestamp() AT TIME ZONE 'Europe/Berlin' AS local_time
+        )
+        SELECT ARRAY(
+          SELECT required.count_type
+          FROM core.cash_safe_settings settings
+          CROSS JOIN (VALUES ('morning', 1), ('handover', 2)) AS required(count_type, position)
+          WHERE settings.branch_id=$1
+          AND NOT EXISTS (
+            SELECT 1 FROM core.cash_safe_counts c
+            WHERE c.branch_id=$1 AND c.business_date=local_time::date AND c.count_type=required.count_type AND c.status='completed'
+          )
+          AND CASE WHEN required.count_type='morning' THEN EXISTS (
+            SELECT 1 FROM core.cash_drawer_opening_counts o
+            WHERE o.branch_id=$1 AND o.business_date=local_time::date
+          ) ELSE local_time::time >= TIME '12:00' END
+          ORDER BY required.position
+        ) AS pending,
+        CEIL(EXTRACT(EPOCH FROM (
+          ((local_time::date + CASE WHEN local_time::time < TIME '12:00'
+            THEN INTERVAL '12 hours' ELSE INTERVAL '1 day' END) AT TIME ZONE 'Europe/Berlin')
+          - statement_timestamp()
+        )) * 1000)::integer AS next_update_ms
+        FROM berlin_clock`, [branch.id]);
+        if (!closed) {
+          res.write(JSON.stringify(status.pending) + '\n');
+          timer = setTimeout(refresh, Math.max(1, status.next_update_ms));
+        }
+      } catch (error) {
+        console.error('[SAFE_COUNT_STATUS_ERROR]', error?.code || error?.message);
+        res.end();
+      } finally {
+        refreshing = false;
+        if (refreshPending) {
+          refreshPending = false;
+          if (!res.writableEnded) void refresh();
+        }
+      }
+    };
+
+    res.once('close', () => {
+      closed = true;
+      clearTimeout(timer);
+      clearInterval(heartbeat);
+      safeCheckChanges.off(branch.id, refresh);
+    });
+    safeCheckChanges.on(branch.id, refresh);
+    await refresh();
+  } catch (error) {
+    if (res.headersSent) return res.end();
+    return res.status(error.statusCode || 500).json({ message: error.statusCode ? error.message : 'Tresorstatus konnte nicht geladen werden.' });
   }
 });
 
@@ -472,6 +561,8 @@ router.post('/safe-counts', async (req, res) => {
     if (countType === 'closing' && req.body?.dayCloseWorkflow !== true) {
       throw Object.assign(new Error('Die Abendzählung ist ausschließlich in der Tagesabrechnung möglich.'), { statusCode:400 });
     }
+    await client.query('SELECT pg_advisory_xact_lock($1,$2)', [branch.id,424242]);
+    await ensureBusinessDayOpen(client, branch.id, businessDate);
     const counterToken = countType === 'handover' ? req.body?.handoverFromProofToken : req.body?.counterProofToken;
     const recorderToken = countType === 'handover' ? req.body?.handoverToProofToken : req.body?.recorderProofToken;
     const counterPinId = verifyPinProof(counterToken, branch.id);
@@ -507,6 +598,16 @@ router.post('/safe-counts', async (req, res) => {
       };
     }
     const labels = participantLabels(countType);
+    let handoverSubstitute = null;
+    if (countType === 'handover') {
+      const morning = await client.query(`SELECT counter_pin_id,recorder_pin_id
+        FROM core.cash_safe_counts WHERE branch_id=$1 AND business_date=$2
+        AND count_type='morning' AND status='completed'`, [branch.id,businessDate]);
+      if (morning.rows[0]) {
+        const { counter_pin_id, recorder_pin_id } = morning.rows[0];
+        handoverSubstitute = ![Number(counter_pin_id), Number(recorder_pin_id)].includes(counterPinId);
+      }
+    }
     const legacyDifference = validated.differenceCents ?? 0;
     const result = await client.query(`INSERT INTO core.cash_safe_counts
       (branch_id,count_type,counter_pin_id,recorder_pin_id,previous_count_id,standard_balance_cents,
@@ -514,8 +615,8 @@ router.post('/safe-counts', async (req, res) => {
        expected_balance_cents,counted_total_cents,difference_cents,denomination_counts,created_by_user_id,
        count_mode,previous_evening_count_id,fixed_drawer_cents,little_bertha_cents,loose_money_cents,
        coin_roll_counts,coin_roll_total_cents,banknote_counts,banknote_total_cents,eurocontrol_total_cents,
-       first_employee_role,second_employee_role,business_date)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::jsonb,$15,$16,$17,$18,$19,$20,$21::jsonb,$22,$23::jsonb,$24,$25,$26,$27,$28)
+       first_employee_role,second_employee_role,business_date,handover_substitute,completed_at)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::jsonb,$15,$16,$17,$18,$19,$20,$21::jsonb,$22,$23::jsonb,$24,$25,$26,$27,$28,$29,clock_timestamp())
       RETURNING id,business_date,completed_at`, [
       branch.id,countType,counterPinId,recorderPinId,previousCountId,
       figures.fixedDrawerCents + figures.littleBerthaCents,figures.countedTotalCents,figures.looseMoneyCents,
@@ -523,9 +624,10 @@ router.post('/safe-counts', async (req, res) => {
       figures.countedTotalCents,legacyDifference,JSON.stringify({ rolls:figures.coinRollCounts, notes:figures.banknoteCounts }),req.user.id,
       validated.mode,previousEveningCountId,figures.fixedDrawerCents,figures.littleBerthaCents,figures.looseMoneyCents,
       JSON.stringify(figures.coinRollCounts),figures.rollTotalCents,JSON.stringify(figures.banknoteCounts),
-      figures.banknoteTotalCents,validated.eurocontrolTotalCents,labels[0],labels[1],businessDate,
+      figures.banknoteTotalCents,validated.eurocontrolTotalCents,labels[0],labels[1],businessDate,handoverSubstitute,
     ]);
     await client.query('COMMIT');
+    notifySafeCheckChanged(branch.id, businessDate);
     return res.status(201).json({ safeCount:{
       id:Number(result.rows[0].id), businessDate:result.rows[0].business_date, completedAt:result.rows[0].completed_at,
       branch:branch.name, countType, counter:{id:counterPinId,name:employeeById.get(counterPinId).display_name},
@@ -581,6 +683,10 @@ router.post('/day-close/finalize', async (req, res) => {
     let metadata;
     try { metadata = normalizeV2FinalizationMetadata(req.body || {}); }
     catch (validationError) { throw Object.assign(validationError, { statusCode:400 }); }
+    const closeException = normalizeCloseException(context.missingSafeChecks, req.body?.closeException, context.finalSafeCount);
+    if (metadata.workflowVersion !== 'v2') {
+      throw Object.assign(new Error('Der Tagesabschluss benötigt zwei persönliche PIN-Freigaben.'), { statusCode:409 });
+    }
     let approvals = [];
     if (metadata.workflowVersion === 'v2') {
       const approvalPinIds = metadata.approvalProofTokens.map((token) => verifyPinProof(token, branch.id));
@@ -605,6 +711,7 @@ router.post('/day-close/finalize', async (req, res) => {
       babReconciliation:null,
       babReport,
       approvals,
+      closeException,
       totals:context.totals,
       closings:context.closings,
       replacedOpenings:context.replacedOpenings,
@@ -615,9 +722,9 @@ router.post('/day-close/finalize', async (req, res) => {
       bankPayoutConfirmed:true, safeBagConfirmed:true,
     };
     const result = await client.query(`UPDATE core.cash_business_days
-      SET status='finalized',finalized_at=$1,finalized_by_user_id=$2,final_report=$3::jsonb
+      SET status='finalized',finalized_at=$1,finalized_by_user_id=$2,final_report=$3::jsonb,close_exception=$5::jsonb
       WHERE id=$4 AND status='open'
-      RETURNING id,business_date,status,finalized_at,final_report`, [finalizedAt,req.user.id,JSON.stringify(report),businessDay.id]);
+      RETURNING id,business_date,status,finalized_at,final_report`, [finalizedAt,req.user.id,JSON.stringify(report),businessDay.id,closeException]);
     if (!result.rows[0]) throw Object.assign(new Error('Der Geschäftstag wurde zwischenzeitlich bereits abgeschlossen.'), { statusCode:409 });
     await deleteBusinessDayDrafts(client, {
       branchId:branch.id,
@@ -672,6 +779,9 @@ router.post('/deposit-receipts/confirm', async (req, res) => {
   const ids = receiptBusinessDayIds(req.body?.closingIds);
   const validation = validateDepositReceipt(req.body || {});
   if (!ids) validation.errors.unshift('Mindestens ein gültiger Tagesabschluss muss ausgewählt werden.');
+  if (!/^\d{4}$/.test(String(req.body?.pin || '')) || !/^\d{4}$/.test(String(req.body?.secondPin || ''))) {
+    validation.errors.push('Bitte beide persönlichen PINs eingeben.');
+  }
   if (validation.errors.length) return res.status(400).json({ message:validation.errors.join(' ') });
   if (!consumePinAttempt(req)) return res.status(429).json({ message:'Zu viele PIN-Versuche. Bitte 15 Minuten warten.' });
 
@@ -680,6 +790,10 @@ router.post('/deposit-receipts/confirm', async (req, res) => {
     await client.query('BEGIN');
     const branch = await resolveBranch(client, req);
     const employee = await verifyReceiptEmployee(client, req.body?.pin);
+    const secondEmployee = await verifyReceiptEmployee(client, req.body?.secondPin);
+    if (employee.id === secondEmployee.id) {
+      throw Object.assign(new Error('Es müssen zwei unterschiedliche Personen bestätigen.'), { statusCode:400 });
+    }
     const days = await client.query(`SELECT day.id,
         TO_CHAR(day.business_date,'YYYY-MM-DD') AS business_date,
         COALESCE((day.final_report->'totals'->>'bankPayoutCents')::bigint,0) AS expected_deposit_cents
@@ -702,11 +816,11 @@ router.post('/deposit-receipts/confirm', async (req, res) => {
     const receipt = await client.query(`INSERT INTO core.cash_deposit_receipts
       (branch_id,deposit_date,deposit_time,transaction_number,terminal_number,purpose,
        banknote_counts,receipt_total_cents,ocr_confidence,archive_mode,
-       confirmed_by_pin_id,confirmed_by_name,image_retained)
-      VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,'manual_onedrive',$10,$11,false)
+       confirmed_by_pin_id,confirmed_by_name,second_confirmed_by_pin_id,second_confirmed_by_name,image_retained)
+      VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,'manual_onedrive',$10,$11,$12,$13,false)
       RETURNING id,deposit_date,deposit_time,transaction_number,terminal_number,purpose,
         banknote_counts,receipt_total_cents,ocr_confidence,archive_mode,
-        confirmed_by_name,confirmed_at,image_retained`, [
+        confirmed_by_name,second_confirmed_by_name,confirmed_at,image_retained`, [
       branch.id,
       validation.normalized.depositDate,
       validation.normalized.depositTime,
@@ -718,6 +832,8 @@ router.post('/deposit-receipts/confirm', async (req, res) => {
       validation.normalized.ocrConfidence,
       employee.id,
       employee.name,
+      secondEmployee.id,
+      secondEmployee.name,
     ]);
     for (const id of ids) {
       await client.query(`INSERT INTO core.cash_deposit_receipt_business_days (receipt_id,business_day_id)
@@ -725,7 +841,7 @@ router.post('/deposit-receipts/confirm', async (req, res) => {
     }
     await client.query(`UPDATE core.filiale_pins
       SET failed_attempts=0,locked_until=NULL,last_failed_at=NULL,last_used_at=NOW()
-      WHERE id=$1`, [employee.id]);
+      WHERE id=ANY($1::bigint[])`, [[employee.id,secondEmployee.id]]);
     await client.query('COMMIT');
     clearPinAttempts(req);
     return res.status(201).json({
@@ -759,6 +875,7 @@ router.get('/business-days', async (req, res) => {
       totals:row.final_report?.totals || {}, babReport:row.final_report?.babReport || null,
       closingCount:Array.isArray(row.final_report?.closings) ? row.final_report.closings.length : 0,
       receiptVerified:row.receipt_verified === true,
+      closeException:row.final_report?.closeException ?? null,
     })) });
   } catch (error) {
     console.error('GET /api/tageskasse/business-days Fehler:', error);
@@ -777,7 +894,7 @@ router.get('/business-days/:date', async (req, res) => {
         receipt.transaction_number AS receipt_transaction_number,
         receipt.terminal_number AS receipt_terminal_number,
         receipt.receipt_total_cents,receipt.confirmed_by_pin_id,
-        receipt.confirmed_by_name,receipt.confirmed_at
+        receipt.confirmed_by_name,receipt.second_confirmed_by_pin_id,receipt.second_confirmed_by_name,receipt.confirmed_at
       FROM core.cash_business_days day
       LEFT JOIN core.cash_deposit_receipt_business_days link ON link.business_day_id=day.id
       LEFT JOIN core.cash_deposit_receipts receipt ON receipt.id=link.receipt_id
@@ -795,6 +912,9 @@ router.get('/business-days/:date', async (req, res) => {
       receiptTotalCents:Number(row.receipt_total_cents),
       verifiedAt:row.confirmed_at,
       verifiedBy:{ id:Number(row.confirmed_by_pin_id), name:row.confirmed_by_name },
+      secondVerifiedBy:row.second_confirmed_by_pin_id == null ? null : {
+        id:Number(row.second_confirmed_by_pin_id), name:row.second_confirmed_by_name,
+      },
     };
     return res.json({ report });
   } catch (error) {
@@ -997,6 +1117,7 @@ router.post('/opening-counts', async (req, res) => {
       await client.query('UPDATE core.cash_drawer_opening_counts SET replaced_by_opening_id=$1 WHERE id=$2', [result.rows[0].id,replacedOpeningId]);
     }
     await client.query('COMMIT');
+    notifySafeCheckChanged(branch.id, businessDate);
     return res.status(201).json({ openingCount: {
       id: Number(result.rows[0].id), businessDate: result.rows[0].business_date,
       completedAt: result.rows[0].completed_at, branch: branch.name, drawerNumber: checked.drawerNumber,
