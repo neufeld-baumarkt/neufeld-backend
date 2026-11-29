@@ -1,4 +1,4 @@
-const { pendingSafeBagControl, pendingSafeBagDays, safeBagReleaseJoin, receiptExpectedCents } = require('../lib/safeBagChecks');
+const { depositSafeOpened: storedDepositSafeOpened, pendingSafeBagControl, pendingSafeBagDays, safeBagReleaseJoin, receiptExpectedCents } = require('../lib/safeBagChecks');
 const { blindDepositDays, banknoteTotal, bankReleaseDetails, independentRecountDetails, mayOverrideBankControl } = require('../lib/cashControlPolicy');
 const { issueCoinCountWindow, verifyCoinCountWindow, loadCoinPickupBalance } = require('../lib/coinPickupBalance');
 const express = require('express');
@@ -1531,7 +1531,7 @@ const validCashDayId = (value) => /^[1-9][0-9]{0,17}$/.test(String(value));
 function bankReleaseDay(row) {
   return {
     id:String(row.id), businessDate:normalizeCashBusinessDate(row.business_date),
-    access:row.final_report?.depositSafeOpened ?? null,
+    access:row.deposit_safe_opened ?? null,
     bookedCents:row.final_report?.babReport?.bookedCents ?? null,
     release:row.release_details ? { ...row.release_details, createdAt:row.released_at } : null,
   };
@@ -1540,6 +1540,7 @@ function bankReleaseDay(row) {
 async function loadBankReleaseDay(queryable, branchId, dayId) {
   if (!validCashDayId(dayId)) throw problem('Der Geschäftstag ist ungültig.');
   const { rows:[row] } = await queryable.query(`SELECT d.id,d.business_date,d.final_report,
+    ${storedDepositSafeOpened('d')} AS deposit_safe_opened,
     r.details AS release_details,r.created_at AS released_at,
     EXISTS (SELECT 1 FROM core.cash_deposit_receipt_business_days link WHERE link.business_day_id=d.id) AS deposit_completed
     FROM core.cash_business_days d LEFT JOIN core.cash_bank_releases r ON r.business_day_id=d.id
@@ -1552,8 +1553,8 @@ router.get('/bank-releases', async (req, res) => {
   try {
     const branch = await resolveBranch(pool, req);
     const { rows } = await pool.query(`SELECT d.id,d.business_date,
-        jsonb_build_object('depositSafeOpened',d.final_report->'depositSafeOpened',
-          'babReport',jsonb_build_object('bookedCents',d.final_report->'babReport'->'bookedCents')) AS final_report,
+        jsonb_build_object('babReport',jsonb_build_object('bookedCents',d.final_report->'babReport'->'bookedCents')) AS final_report,
+        ${storedDepositSafeOpened('d')} AS deposit_safe_opened,
         r.details AS release_details,r.created_at AS released_at
       FROM core.cash_business_days d LEFT JOIN core.cash_bank_releases r ON r.business_day_id=d.id
       WHERE d.branch_id=$1 AND d.status='finalized' ORDER BY d.business_date DESC`, [branch.id]);
