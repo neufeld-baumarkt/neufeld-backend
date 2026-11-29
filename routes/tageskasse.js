@@ -455,10 +455,11 @@ router.get('/safe-counts/pending', async (req, res) => {
             SELECT 1 FROM core.cash_safe_counts c
             WHERE c.branch_id=$1 AND c.business_date=local_time::date AND c.count_type=required.count_type AND c.status='completed'
           )
-          AND CASE WHEN required.count_type='morning' THEN EXISTS (
+          AND EXISTS (
             SELECT 1 FROM core.cash_drawer_opening_counts o
             WHERE o.branch_id=$1 AND o.business_date=local_time::date
-          ) ELSE local_time::time >= TIME '12:00' END
+          )
+          AND (required.count_type='morning' OR local_time::time >= TIME '12:00')
           ORDER BY required.position
         ) AS pending,
         CEIL(EXTRACT(EPOCH FROM (
