@@ -1,4 +1,5 @@
-const { banknoteTotal, bankReleaseDetails, independentRecountDetails, mayOverrideBankControl } = require('../lib/cashControlPolicy');
+const { pendingSafeBagControl, pendingSafeBagDays, safeBagReleaseJoin, receiptExpectedCents } = require('../lib/safeBagChecks');
+const { blindDepositDays, banknoteTotal, bankReleaseDetails, independentRecountDetails, mayOverrideBankControl } = require('../lib/cashControlPolicy');
 const { issueCoinCountWindow, verifyCoinCountWindow, loadCoinPickupBalance } = require('../lib/coinPickupBalance');
 const express = require('express');
 const bcrypt = require('bcrypt');
@@ -476,7 +477,11 @@ router.get('/safe-counts/pending', async (req, res) => {
         )) * 1000)::integer AS next_update_ms
         FROM berlin_clock`, [branch.id]);
         if (!closed) {
-          res.write(JSON.stringify(status.pending) + '\n');
+          const payload = req.query.includeBank === 'true'
+            ? { pending:status.pending, safeBags:await pendingSafeBagDays(pool, branch.id) }
+            : status.pending;
+          if (closed) return;
+          res.write(JSON.stringify(payload) + '\n');
           timer = setTimeout(refresh, Math.max(1, status.next_update_ms));
         }
       } catch (error) {
@@ -747,6 +752,7 @@ router.post('/day-close/finalize', async (req, res) => {
       businessDate,
     });
     await client.query('COMMIT');
+    safeCheckChanges.emit(branch.id);
     return res.status(201).json({ report:result.rows[0].final_report });
   } catch (error) {
     await client.query('ROLLBACK').catch(()=>{});
@@ -763,10 +769,10 @@ router.get('/deposit-receipts/open', async (req, res) => {
     const branch = await resolveBranch(pool, req);
     const result = await pool.query(`SELECT day.id,
         TO_CHAR(day.business_date,'YYYY-MM-DD') AS business_date,
-        COALESCE((day.final_report->'totals'->>'bankPayoutCents')::bigint,0) AS expected_deposit_cents
-      FROM core.cash_business_days day
+        ${receiptExpectedCents} AS expected_deposit_cents,COALESCE(${pendingSafeBagControl},false) AS safe_bag_pending
+      FROM core.cash_business_days day ${safeBagReleaseJoin}
       WHERE day.branch_id=$1 AND day.status='finalized'
-        AND COALESCE((day.final_report->'totals'->>'bankPayoutCents')::bigint,0)>0
+        AND ${receiptExpectedCents}>0
         AND NOT EXISTS (
           SELECT 1 FROM core.cash_deposit_receipt_business_days link
           WHERE link.business_day_id=day.id
@@ -776,6 +782,8 @@ router.get('/deposit-receipts/open', async (req, res) => {
       branch:branch.name,
       closings:result.rows.map((row) => ({
         id:Number(row.id),
+        dayId:String(row.id),
+        safeBagPending:row.safe_bag_pending,
         businessDate:row.business_date,
         expectedDepositCents:Number(row.expected_deposit_cents),
       })),
@@ -838,7 +846,7 @@ router.post('/deposit-receipts/confirm', async (req, res) => {
     }
     const days = await client.query(`SELECT day.id,
         TO_CHAR(day.business_date,'YYYY-MM-DD') AS business_date,
-        COALESCE((day.final_report->'totals'->>'bankPayoutCents')::bigint,0) AS expected_deposit_cents
+        ${receiptExpectedCents} AS expected_deposit_cents
       FROM core.cash_business_days day
       WHERE day.id=ANY($1::bigint[]) AND day.branch_id=$2 AND day.status='finalized'
       ORDER BY day.business_date,day.id FOR UPDATE`, [ids,branch.id]);
@@ -855,16 +863,25 @@ router.post('/deposit-receipts/confirm', async (req, res) => {
     if (expectedTotalCents !== validation.normalized.receiptTotalCents) {
       throw Object.assign(new Error('Belegsumme und ausgewählte Tagesabschlüsse stimmen nicht überein.'), { statusCode:409 });
     }
+    const { rows:pending } = await client.query(`SELECT day.id::text AS id
+      FROM core.cash_business_days day ${safeBagReleaseJoin}
+      WHERE day.id=ANY($1::bigint[]) AND ${pendingSafeBagControl}`, [ids]);
+    const blindDays = blindDepositDays(pending.map((row) => row.id), req.body?.blindSafeBagDayIds);
     const receipt = await insertReceipt(client, branch, validation.normalized, employee, secondEmployee);
     for (const id of ids) {
       await client.query(`INSERT INTO core.cash_deposit_receipt_business_days (receipt_id,business_day_id)
         VALUES ($1,$2)`, [receipt.id,id]);
+    }
+    for (const dayId of blindDays) {
+      await client.query(`INSERT INTO core.cash_safe_bag_blind_deposits
+        (business_day_id,receipt_id,recorded_by_user_id) VALUES ($1,$2,$3)`, [dayId,receipt.id,req.user.id]);
     }
     await client.query(`UPDATE core.filiale_pins
       SET failed_attempts=0,locked_until=NULL,last_failed_at=NULL,last_used_at=NOW()
       WHERE id=ANY($1::bigint[])`, [[employee.id,secondEmployee.id]]);
     await client.query('COMMIT');
     clearPinAttempts(req);
+    if (blindDays.length) safeCheckChanges.emit(branch.id);
     return res.status(201).json({
       receipt:receipt,
       closings:days.rows.map((row) => ({
@@ -909,7 +926,7 @@ router.get('/business-days/:date', async (req, res) => {
     const businessDate = String(req.params.date || '');
     if (!/^\d{4}-\d{2}-\d{2}$/.test(businessDate)) return res.status(400).json({ message:'Das Datum ist ungültig.' });
     const branch = await resolveBranch(pool, req);
-    const result = await pool.query(`SELECT day.final_report,receipt.id AS receipt_id,
+    const result = await pool.query(`SELECT day.final_report,receipt.id AS receipt_id,blind.created_at AS safe_bag_blind_at,
         TO_CHAR(receipt.deposit_date,'YYYY-MM-DD') AS receipt_deposit_date,
         TO_CHAR(receipt.deposit_time,'HH24:MI') AS receipt_deposit_time,
         receipt.transaction_number AS receipt_transaction_number,
@@ -919,11 +936,13 @@ router.get('/business-days/:date', async (req, res) => {
       FROM core.cash_business_days day
       LEFT JOIN core.cash_deposit_receipt_business_days link ON link.business_day_id=day.id
       LEFT JOIN core.cash_deposit_receipts receipt ON receipt.id=link.receipt_id
+      LEFT JOIN core.cash_safe_bag_blind_deposits blind ON blind.business_day_id=day.id AND blind.receipt_id=receipt.id
       WHERE day.branch_id=$1 AND day.business_date=$2 AND day.status='finalized'`, [branch.id,businessDate]);
     if (!result.rows[0]) return res.status(404).json({ message:'Für dieses Datum wurde kein abgeschlossener Tagesbericht gefunden.' });
     const row = result.rows[0];
     const report = enrichFinalReport(row.final_report);
     report.receiptVerified = row.receipt_id != null;
+    report.safeBagBlindAt = row.safe_bag_blind_at ?? null;
     report.depositReceipt = row.receipt_id == null ? null : {
       id:Number(row.receipt_id),
       depositDate:row.receipt_deposit_date,
@@ -1521,14 +1540,12 @@ function bankReleaseDay(row) {
 async function loadBankReleaseDay(queryable, branchId, dayId) {
   if (!validCashDayId(dayId)) throw problem('Der Geschäftstag ist ungültig.');
   const { rows:[row] } = await queryable.query(`SELECT d.id,d.business_date,d.final_report,
-    r.details AS release_details,r.created_at AS released_at
+    r.details AS release_details,r.created_at AS released_at,
+    EXISTS (SELECT 1 FROM core.cash_deposit_receipt_business_days link WHERE link.business_day_id=d.id) AS deposit_completed
     FROM core.cash_business_days d LEFT JOIN core.cash_bank_releases r ON r.business_day_id=d.id
     WHERE d.branch_id=$1 AND d.id=$2 AND d.status='finalized'`, [branchId, dayId]);
   if (!row) throw problem('Der abgeschlossene Geschäftstag wurde nicht gefunden.', 404);
-  const closings = Array.isArray(row.final_report?.closings) ? row.final_report.closings : [];
-  return { ...bankReleaseDay(row), closings:closings.map((item) => ({
-    id:String(item.id), drawerNumber:item.drawerNumber, expectedCents:Number(item.bankAmountCents), closedAt:item.closedAt,
-  })) };
+  return { ...bankReleaseDay(row), depositCompleted:row.deposit_completed };
 }
 
 router.get('/bank-releases', async (req, res) => {
@@ -1549,7 +1566,8 @@ router.get('/bank-releases/:dayId', async (req, res) => {
   try {
     const branch = await resolveBranch(pool, req);
     res.setHeader('Cache-Control','no-store');
-    return res.json(await loadBankReleaseDay(pool, branch.id, req.params.dayId));
+    const day = await loadBankReleaseDay(pool, branch.id, req.params.dayId);
+    return res.json({ ...day, canOverride:mayOverrideBankControl(req.user) });
   } catch (error) { return sendError(res, error, 'Einzelabrechnungen konnten nicht geladen werden.'); }
 });
 
@@ -1567,11 +1585,13 @@ router.post('/bank-releases/:dayId', async (req, res) => {
       await client.query('COMMIT');
       return res.json({ release:day.release });
     }
+    if (day.depositCompleted) throw problem('Für diesen Geschäftstag liegt bereits ein Einzahlungsbeleg vor.', 409);
     const details = { ...bankReleaseDetails(day, req.body ?? {}, req.user), releasedBy:req.user.name };
     const { rows:[entry] } = await client.query(`INSERT INTO core.cash_bank_releases
       (business_day_id,released_by_user_id,details) VALUES ($1,$2,$3::jsonb) RETURNING created_at`,
     [day.id, req.user.id, JSON.stringify(details)]);
     await client.query('COMMIT');
+    safeCheckChanges.emit(branch.id);
     return res.status(201).json({ release:{ ...details, createdAt:entry.created_at } });
   } catch (error) {
     await client.query('ROLLBACK').catch(() => {});
