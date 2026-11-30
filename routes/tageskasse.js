@@ -297,6 +297,21 @@ function safeCountJson(row) {
   };
 }
 
+async function loadHandoverMorning(client, branchId, businessDate) {
+  const morning = await client.query(`SELECT c.counter_pin_id,c.recorder_pin_id,
+        COALESCE(r.target_cents,c.eurocontrol_total_cents) AS target_cents
+        FROM core.cash_safe_counts c LEFT JOIN core.cash_safe_difference_resolutions r ON r.safe_count_id=c.id
+        WHERE c.branch_id=$1 AND c.business_date=$2 AND c.count_type='morning' AND c.status='completed'`, [branchId,businessDate]);
+  return morning;
+}
+
+async function handoverLooseChange(client, branchId, businessDate) {
+  const { rows:[row] } = await client.query(`SELECT COALESCE(SUM(loose_change_cents),0) AS cents
+    FROM core.cash_drawer_closings
+    WHERE branch_id=$1 AND business_date=$2 AND record_kind='original' AND status='closed'`, [branchId,businessDate]);
+  return Number(row.cents);
+}
+
 async function loadSafeContext(client, branchId, countType, businessDate) {
   const settings = await client.query(`SELECT fixed_drawer_cents,little_bertha_cents FROM core.cash_safe_settings WHERE branch_id=$1`, [branchId]);
   if (!settings.rows[0]) throw Object.assign(new Error('Für diese Filiale ist noch kein Tresor-Standardbestand hinterlegt.'), { statusCode:409 });
@@ -323,9 +338,16 @@ async function loadSafeContext(client, branchId, countType, businessDate) {
     JOIN core.filiale_pins recorder ON recorder.id=c.recorder_pin_id
     WHERE c.branch_id=$1 AND c.business_date=$2 AND c.count_type=$3
     ORDER BY c.completed_at DESC,c.id DESC LIMIT 1`, [branchId,businessDate,countType]);
+  let handoverTargetCents = null;
+  if (countType==='handover') {
+    const morning = await loadHandoverMorning(client, branchId, businessDate);
+    const openingTarget = morning.rows[0]?.target_cents ?? previous.rows[0]?.effective_target_cents;
+    if (openingTarget != null) handoverTargetCents = Number(openingTarget) + await handoverLooseChange(client, branchId, businessDate);
+  }
   return {
     settings:{ fixedDrawerCents:Number(settings.rows[0].fixed_drawer_cents), littleBerthaCents:Number(settings.rows[0].little_bertha_cents) },
     previousEvening:previous.rows[0] ? safeCountJson(previous.rows[0]) : null,
+    handoverTargetCents,
     existingCount:existing.rows[0] ? safeCountJson(existing.rows[0]) : null,
   };
 }
@@ -343,8 +365,8 @@ async function loadBusinessDayCloseContext(client, branch, businessDay) {
       WHERE c.branch_id=$1 AND ((c.business_date<$2 AND c.count_type='closing' AND EXISTS (
         SELECT 1 FROM core.cash_business_days d WHERE d.branch_id=c.branch_id AND d.business_date=c.business_date
           AND d.status='finalized' AND d.final_report->'finalSafeCount'->>'id'=c.id::text
-      )) OR (c.business_date=$2 AND c.count_type IN ('morning','handover')))
-      ORDER BY c.business_date DESC,(c.count_type='handover') DESC,c.completed_at DESC,c.id DESC LIMIT 1`, [branch.id,date]),
+      )) OR (c.business_date=$2 AND c.count_type='morning'))
+      ORDER BY c.business_date DESC,c.completed_at DESC,c.id DESC LIMIT 1`, [branch.id,date]),
     client.query(`SELECT c.*,counter.display_name AS counter_name,recorder.display_name AS recorder_name
       FROM core.cash_safe_counts c
       JOIN core.filiale_pins counter ON counter.id=c.counter_pin_id
@@ -629,20 +651,15 @@ router.post('/safe-counts', async (req, res) => {
     }
     const labels = participantLabels(countType);
     let handoverSubstitute = null;
-    let handoverTarget = null;
     if (countType === 'handover') {
-      const morning = await client.query(`SELECT c.counter_pin_id,c.recorder_pin_id,
-        COALESCE(r.target_cents,c.eurocontrol_total_cents) AS target_cents
-        FROM core.cash_safe_counts c LEFT JOIN core.cash_safe_difference_resolutions r ON r.safe_count_id=c.id
-        WHERE c.branch_id=$1 AND c.business_date=$2 AND c.count_type='morning' AND c.status='completed'`, [branch.id,businessDate]);
+      const morning = await loadHandoverMorning(client, branch.id, businessDate);
       if (morning.rows[0]) {
-        const { counter_pin_id, recorder_pin_id, target_cents } = morning.rows[0];
-        handoverTarget = target_cents == null ? null : Number(target_cents);
+        const { counter_pin_id, recorder_pin_id } = morning.rows[0];
         handoverSubstitute = ![Number(counter_pin_id), Number(recorder_pin_id)].includes(counterPinId);
       }
     }
     const target = countType === 'closing' ? validated.eurocontrolTotalCents
-      : handoverTarget ?? context.previousEvening?.effectiveTargetCents ?? null;
+      : countType === 'handover' ? context.handoverTargetCents : context.previousEvening?.effectiveTargetCents ?? null;
     const difference = target === null ? null : figures.countedTotalCents - target;
     const result = await client.query(`INSERT INTO core.cash_safe_counts
       (branch_id,count_type,counter_pin_id,recorder_pin_id,previous_count_id,standard_balance_cents,
