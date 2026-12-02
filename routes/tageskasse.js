@@ -293,6 +293,7 @@ function safeCountJson(row) {
     eurocontrolTotalCents:row.eurocontrol_total_cents == null ? null : Number(row.eurocontrol_total_cents),
     effectiveTargetCents:row.effective_target_cents == null ? null : Number(row.effective_target_cents),
     denominationsCurrent:row.denominations_current !== false,
+    handoverSubstitute:row.handover_substitute === true,
     status:row.status, completedAt:row.completed_at,
   };
 }
@@ -658,6 +659,13 @@ router.post('/safe-counts', async (req, res) => {
         handoverSubstitute = ![Number(counter_pin_id), Number(recorder_pin_id)].includes(counterPinId);
       }
     }
+    if (handoverSubstitute && req.body?.confirmHandoverSubstitute !== true) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({
+        code:'SAFE_HANDOVER_SUBSTITUTE_CONFIRMATION_REQUIRED',
+        message:'Die übergebende Person hat bei der Morgenzählung nicht mitgezählt. Eine Ersatzübergabe wird im Protokoll vermerkt.',
+      });
+    }
     const target = countType === 'closing' ? validated.eurocontrolTotalCents
       : countType === 'handover' ? context.handoverTargetCents : context.previousEvening?.effectiveTargetCents ?? null;
     const difference = target === null ? null : figures.countedTotalCents - target;
@@ -690,6 +698,7 @@ router.post('/safe-counts', async (req, res) => {
         {id:recorderPinId,name:employeeById.get(recorderPinId).display_name,role:labels[1]},
       ],
       mode:validated.mode,previousEveningCountId,...figures,
+      handoverSubstitute:handoverSubstitute === true,
       eurocontrolTotalCents:target,differenceCents:difference,status:'completed',
     } });
   } catch (error) {
