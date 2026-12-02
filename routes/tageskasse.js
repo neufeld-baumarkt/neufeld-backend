@@ -71,15 +71,15 @@ async function verifyReceiptEmployee(client, pinValue) {
     throw Object.assign(new Error('Der Mitarbeiter-PIN muss genau vier Ziffern haben.'), { statusCode:400 });
   }
   if (pin === '0000') {
-    throw Object.assign(new Error('Bitte zuerst einen persÃ¶nlichen PIN festlegen.'), { statusCode:409 });
+    throw Object.assign(new Error('Bitte zuerst einen persönlichen PIN festlegen.'), { statusCode:409 });
   }
   const candidates = await client.query(`SELECT id,display_name,pin_hash,must_change_pin,locked_until
     FROM core.filiale_pins WHERE is_active=true ORDER BY id`);
   const matches = await findActivePinMatches(candidates.rows, pin, bcrypt.compare);
   if (matches.length > 1) {
-    throw Object.assign(new Error('Dieser PIN ist nicht eindeutig. Bitte die PIN-Verwaltung Ã¶ffnen.'), { statusCode:409 });
+    throw Object.assign(new Error('Dieser PIN ist nicht eindeutig. Bitte die PIN-Verwaltung öffnen.'), { statusCode:409 });
   }
-  if (!matches[0]) throw Object.assign(new Error('PIN ungÃ¼ltig.'), { statusCode:401 });
+  if (!matches[0]) throw Object.assign(new Error('PIN ungültig.'), { statusCode:401 });
   return { id:Number(matches[0].id), name:matches[0].display_name };
 }
 
@@ -100,7 +100,7 @@ async function ensureBusinessDay(client, branchId, businessDate = null) {
 async function ensureBusinessDayOpen(client, branchId, businessDate = null) {
   const businessDay = await ensureBusinessDay(client, branchId, businessDate);
   if (businessDay.status !== 'open') {
-    throw Object.assign(new Error('Dieser GeschÃ¤ftstag wurde bereits verbindlich abgeschlossen und ist vollstÃ¤ndig Read-only.'), { statusCode:409 });
+    throw Object.assign(new Error('Dieser Geschäftstag wurde bereits verbindlich abgeschlossen und ist vollständig Read-only.'), { statusCode:409 });
   }
   return businessDay;
 }
@@ -132,7 +132,7 @@ function verifyPinProof(token, branchId) {
     if (proof.type !== 'cash-pin-proof' || Number(proof.branchId) !== Number(branchId) || !Number.isInteger(Number(proof.pinId))) throw new Error('invalid proof');
     return Number(proof.pinId);
   } catch {
-    throw Object.assign(new Error('Eine Mitarbeiter-PIN-BestÃ¤tigung ist abgelaufen. Bitte den Vorgang neu beginnen.'), { statusCode: 401 });
+    throw Object.assign(new Error('Eine Mitarbeiter-PIN-Bestätigung ist abgelaufen. Bitte den Vorgang neu beginnen.'), { statusCode: 401 });
   }
 }
 
@@ -202,9 +202,9 @@ router.put('/workflow-drafts/:workflowType/:draftKey', async (req,res)=>{
     const workflowType=normalizeWorkflowType(req.params.workflowType); const draftKey=normalizeDraftKey(req.params.draftKey); const payload=normalizeDraftPayload(req.body);
     if(req.runtimeControl?.mode==='draining'&&payload.expectedRevision===0) throw Object.assign(new Error('Wartung wird vorbereitet. Es kann kein neuer Kassenprozess begonnen werden.'),{statusCode:503});
     const dayStatus=await lockDraftBusinessDay(client,{branchId:branch.id,businessDate});
-    if(dayStatus==='finalized') throw Object.assign(new Error('Dieser GeschÃ¤ftstag ist bereits verbindlich abgeschlossen.'),{statusCode:409});
+    if(dayStatus==='finalized') throw Object.assign(new Error('Dieser Geschäftstag ist bereits verbindlich abgeschlossen.'),{statusCode:409});
     const saved=await saveWorkflowDraftRevision(client,{branchId:branch.id,businessDate,workflowType,draftKey,stage:payload.stage,serializedState:payload.serialized,userId:req.user.id,expectedRevision:payload.expectedRevision});
-    if(!saved.row) throw Object.assign(new Error('Der Entwurf wurde inzwischen auf einem anderen GerÃ¤t geÃ¤ndert. Bitte neu laden.'),{statusCode:409});
+    if(!saved.row) throw Object.assign(new Error('Der Entwurf wurde inzwischen auf einem anderen Gerät geändert. Bitte neu laden.'),{statusCode:409});
     await client.query('COMMIT');
     return res.json({draft:workflowDraftJson(saved.row)});
   } catch(error){await client.query('ROLLBACK').catch(()=>{}); return res.status(error.statusCode||500).json({message:error.statusCode?error.message:'Entwurf konnte nicht gespeichert werden.'});}
@@ -216,7 +216,7 @@ router.post('/workflow-drafts/:workflowType/:draftKey/close', async (req,res)=>{
     const branch=await resolveBranch(pool,req); const businessDate=resolveCashBusinessDate(req);
     const workflowType=normalizeWorkflowType(req.params.workflowType); const draftKey=normalizeDraftKey(req.params.draftKey); const payload=normalizeClosePayload(req.body);
     const result=await pool.query(`UPDATE controlling.cash_workflow_drafts SET status=$5,closed_at=NOW(),updated_at=NOW(),updated_by_user_id=$6,revision=revision+1 WHERE filiale_id=$1 AND business_date=$2 AND workflow_type=$3 AND draft_key=$4 AND status='active' AND revision=$7 RETURNING id,status,revision,closed_at`,[branch.id,businessDate,workflowType,draftKey,payload.status,req.user.id,payload.expectedRevision]);
-    if(!result.rows[0]) throw Object.assign(new Error('Der Entwurf wurde inzwischen geÃ¤ndert oder bereits geschlossen. Bitte neu laden.'),{statusCode:409});
+    if(!result.rows[0]) throw Object.assign(new Error('Der Entwurf wurde inzwischen geändert oder bereits geschlossen. Bitte neu laden.'),{statusCode:409});
     return res.json({draft:{id:result.rows[0].id,status:result.rows[0].status,revision:Number(result.rows[0].revision),closedAt:result.rows[0].closed_at}});
   } catch(error){return res.status(error.statusCode||500).json({message:error.statusCode?error.message:'Entwurf konnte nicht geschlossen werden.'});}
 });
@@ -234,7 +234,7 @@ router.post('/calculations/opening', async (req,res)=>{
       calculation.coinWarning = evaluateOpeningCoins(req.body.counts, previousClosing);
     }
     return res.json({ calculation });
-  } catch(error){return res.status(error.statusCode||400).json({message:error.message||'Die EinzÃ¤hlung konnte nicht berechnet werden.'});}
+  } catch(error){return res.status(error.statusCode||400).json({message:error.message||'Die Einzählung konnte nicht berechnet werden.'});}
 });
 
 router.post('/calculations/closing', async (req,res)=>{
@@ -247,7 +247,7 @@ router.post('/calculations/safe-count', async (req,res)=>{
     const countType=validateSafeCountType(req.body?.countType); const branch=await resolveBranch(pool,req);
     const context=await loadSafeContext(pool,branch.id,countType,resolveCashBusinessDate(req));
     return res.json({ calculation:safePreview({ ...req.body,settings:context.settings }) });
-  } catch(error){return res.status(error.statusCode||400).json({message:error.message||'Die TresorzÃ¤hlung konnte nicht berechnet werden.'});}
+  } catch(error){return res.status(error.statusCode||400).json({message:error.message||'Die Tresorzählung konnte nicht berechnet werden.'});}
 });
 
 router.post('/calculations/day-close', async (req,res)=>{
@@ -315,7 +315,7 @@ async function handoverLooseChange(client, branchId, businessDate) {
 
 async function loadSafeContext(client, branchId, countType, businessDate) {
   const settings = await client.query(`SELECT fixed_drawer_cents,little_bertha_cents FROM core.cash_safe_settings WHERE branch_id=$1`, [branchId]);
-  if (!settings.rows[0]) throw Object.assign(new Error('FÃ¼r diese Filiale ist noch kein Tresor-Standardbestand hinterlegt.'), { statusCode:409 });
+  if (!settings.rows[0]) throw Object.assign(new Error('Für diese Filiale ist noch kein Tresor-Standardbestand hinterlegt.'), { statusCode:409 });
   const previous = await client.query(`SELECT c.*,counter.display_name AS counter_name,recorder.display_name AS recorder_name,
     COALESCE(r.target_cents,c.eurocontrol_total_cents) AS effective_target_cents,
     COALESCE(r.actual_cents,c.counted_total_cents)=c.counted_total_cents AS denominations_current
@@ -405,7 +405,7 @@ async function loadBusinessDayCloseContext(client, branch, businessDay) {
       WHERE branch_id=$1 AND business_date=$2 AND record_kind='original'`, [branch.id,date]),
   ]);
   const settings = settingsResult.rows[0];
-  if (!settings) throw Object.assign(new Error('FÃ¼r diese Filiale ist kein Tresor-Standardbestand hinterlegt.'), { statusCode:409 });
+  if (!settings) throw Object.assign(new Error('Für diese Filiale ist kein Tresor-Standardbestand hinterlegt.'), { statusCode:409 });
   const finalSafeRow = finalSafeResult.rows[0] || null;
   const closings = closingResult.rows.map(closingJson);
   const openings = openingResult.rows.map(openingJson);
@@ -435,7 +435,7 @@ async function loadBusinessDayCloseContext(client, branch, businessDay) {
 
 router.get('/branches', async (req, res) => {
   try {
-    if (!canUseCashModule(req.user)) return res.status(403).json({ message: 'Die Tageskassenabrechnung ist fÃ¼r diesen Benutzer nicht freigegeben.' });
+    if (!canUseCashModule(req.user)) return res.status(403).json({ message: 'Die Tageskassenabrechnung ist für diesen Benutzer nicht freigegeben.' });
     const assigned = String(req.user?.filiale || '').trim();
     if (isCentralRole(req.user?.role) && assigned.toLowerCase() === 'alle') {
       const result = await pool.query(`SELECT id,name FROM public.filialen
@@ -594,7 +594,7 @@ router.get('/safe-counts', async (req, res) => {
     return res.json({ branch:branch.name, counts:result.rows.map(safeCountJson) });
   } catch (error) {
     console.error('GET /api/tageskasse/safe-counts Fehler:', error);
-    return res.status(error.statusCode || 500).json({ message:error.statusCode ? error.message : 'TresorzÃ¤hlungen konnten nicht geladen werden.' });
+    return res.status(error.statusCode || 500).json({ message:error.statusCode ? error.message : 'Tresorzählungen konnten nicht geladen werden.' });
   }
 });
 
@@ -612,7 +612,7 @@ router.post('/safe-counts', async (req, res) => {
       throw Object.assign(validationError, { statusCode:400 });
     }
     if (countType === 'closing' && req.body?.dayCloseWorkflow !== true) {
-      throw Object.assign(new Error('Die AbendzÃ¤hlung ist ausschlieÃlich in der Tagesabrechnung mÃ¶glich.'), { statusCode:400 });
+      throw Object.assign(new Error('Die Abendzählung ist ausschließlich in der Tagesabrechnung möglich.'), { statusCode:400 });
     }
     await client.query('SELECT pg_advisory_xact_lock($1,$2)', [branch.id,424242]);
     await ensureBusinessDayOpen(client, branch.id, businessDate);
@@ -620,13 +620,13 @@ router.post('/safe-counts', async (req, res) => {
     const recorderToken = countType === 'handover' ? req.body?.handoverToProofToken : req.body?.recorderProofToken;
     const counterPinId = verifyPinProof(counterToken, branch.id);
     const recorderPinId = verifyPinProof(recorderToken, branch.id);
-    if (counterPinId === recorderPinId) throw Object.assign(new Error('ZÃ¤hlende und eingebende Person mÃ¼ssen zwei unterschiedliche Mitarbeiter sein.'), { statusCode:400 });
+    if (counterPinId === recorderPinId) throw Object.assign(new Error('Zählende und eingebende Person müssen zwei unterschiedliche Mitarbeiter sein.'), { statusCode:400 });
     const employees = await client.query(`SELECT id,display_name FROM core.filiale_pins WHERE id=ANY($1::bigint[]) AND is_active=true`, [[counterPinId,recorderPinId]]);
     const employeeById = new Map(employees.rows.map((row)=>[Number(row.id),row]));
-    if (!employeeById.has(counterPinId) || !employeeById.has(recorderPinId)) throw Object.assign(new Error('Mindestens eine bestÃ¤tigte Person ist nicht mehr aktiv.'), { statusCode:409 });
+    if (!employeeById.has(counterPinId) || !employeeById.has(recorderPinId)) throw Object.assign(new Error('Mindestens eine bestätigte Person ist nicht mehr aktiv.'), { statusCode:409 });
     const context = await loadSafeContext(client, branch.id, countType, businessDate);
     const repeatClosing = countType === 'closing' && context.existingCount && req.body?.repeatClosingConfirmed === true;
-    if (context.existingCount && !repeatClosing) throw Object.assign(new Error('Diese TresorzÃ¤hlung wurde fÃ¼r heute bereits verbindlich abgeschlossen.'), { statusCode:409 });
+    if (context.existingCount && !repeatClosing) throw Object.assign(new Error('Diese Tresorzählung wurde für heute bereits verbindlich abgeschlossen.'), { statusCode:409 });
     let validated;
     try {
       validated = validateSafeCountPayload(req.body, context.settings);
@@ -639,7 +639,7 @@ router.post('/safe-counts', async (req, res) => {
     if (validated.mode === 'confirmation') {
       const previous = context.previousEvening;
       if (!previous || !previous.denominationsCurrent || Number(previous.id) !== Number(req.body?.previousEveningCountId)) {
-        throw Object.assign(new Error('Die bestÃ¤tigte SchlusszÃ¤hlung des Vortags wurde nicht gefunden.'), { statusCode:409 });
+        throw Object.assign(new Error('Die bestätigte Schlusszählung des Vortags wurde nicht gefunden.'), { statusCode:409 });
       }
       previousEveningCountId = previous.id;
       previousCountId = previous.id;
@@ -705,7 +705,7 @@ router.post('/safe-counts', async (req, res) => {
     await client.query('ROLLBACK').catch(()=>{});
     console.error('POST /api/tageskasse/safe-counts Fehler:', error);
     const duplicate = error.code === '23505' && String(error.constraint || '').includes('cash_safe_counts_slot');
-    return res.status(duplicate ? 409 : (error.statusCode || 500)).json({ message:duplicate ? 'Diese TresorzÃ¤hlung wurde fÃ¼r heute bereits abgeschlossen.' : (error.statusCode ? error.message : 'Die TresorzÃ¤hlung konnte nicht gespeichert werden.') });
+    return res.status(duplicate ? 409 : (error.statusCode || 500)).json({ message:duplicate ? 'Diese Tresorzählung wurde für heute bereits abgeschlossen.' : (error.statusCode ? error.message : 'Die Tresorzählung konnte nicht gespeichert werden.') });
   } finally { client.release(); }
 });
 
@@ -734,7 +734,7 @@ router.post('/day-close/finalize', async (req, res) => {
     if (lockedDay.rows[0].status !== 'open') {
       const existingReport = lockedDay.rows[0].final_report;
       if (!matchesCompletedFinalization(existingReport, req.body || {})) {
-        throw Object.assign(new Error('Dieser GeschÃ¤ftstag wurde bereits verbindlich abgeschlossen.'), { statusCode:409 });
+        throw Object.assign(new Error('Dieser Geschäftstag wurde bereits verbindlich abgeschlossen.'), { statusCode:409 });
       }
       await client.query('COMMIT');
       return res.json({ report:existingReport, alreadyFinalized:true });
@@ -749,19 +749,19 @@ router.post('/day-close/finalize', async (req, res) => {
     const closeException = normalizeCloseException(context.missingSafeChecks, req.body?.closeException,
       context.finalSafeCount, expectedSafe, context.openSafeDifference);
     if (metadata.workflowVersion !== 'v2') {
-      throw Object.assign(new Error('Der Tagesabschluss benÃ¶tigt zwei persÃ¶nliche PIN-Freigaben.'), { statusCode:409 });
+      throw Object.assign(new Error('Der Tagesabschluss benötigt zwei persönliche PIN-Freigaben.'), { statusCode:409 });
     }
     let approvals = [];
     if (metadata.workflowVersion === 'v2') {
       const approvalPinIds = metadata.approvalProofTokens.map((token) => verifyPinProof(token, branch.id));
       if (new Set(approvalPinIds).size !== 2) {
-        throw Object.assign(new Error('Der V2-Abschluss muss von zwei unterschiedlichen Personen bestÃ¤tigt werden.'), { statusCode:400 });
+        throw Object.assign(new Error('Der V2-Abschluss muss von zwei unterschiedlichen Personen bestätigt werden.'), { statusCode:400 });
       }
       const approvalRows = await client.query(`SELECT id,display_name FROM core.filiale_pins
         WHERE id=ANY($1::bigint[]) AND is_active=true`, [approvalPinIds]);
       const approvalById = new Map(approvalRows.rows.map((row) => [Number(row.id), row.display_name]));
       if (approvalById.size !== 2) {
-        throw Object.assign(new Error('Mindestens eine bestÃ¤tigte Person ist nicht mehr aktiv.'), { statusCode:409 });
+        throw Object.assign(new Error('Mindestens eine bestätigte Person ist nicht mehr aktiv.'), { statusCode:409 });
       }
       approvals = approvalPinIds.map((id) => ({ id, name:approvalById.get(id) }));
     }
@@ -794,7 +794,7 @@ router.post('/day-close/finalize', async (req, res) => {
       SET status='finalized',finalized_at=$1,finalized_by_user_id=$2,final_report=$3::jsonb,close_exception=$5::jsonb
       WHERE id=$4 AND status='open'
       RETURNING id,business_date,status,finalized_at,final_report`, [finalizedAt,req.user.id,JSON.stringify(report),businessDay.id,closeException]);
-    if (!result.rows[0]) throw Object.assign(new Error('Der GeschÃ¤ftstag wurde zwischenzeitlich bereits abgeschlossen.'), { statusCode:409 });
+    if (!result.rows[0]) throw Object.assign(new Error('Der Geschäftstag wurde zwischenzeitlich bereits abgeschlossen.'), { statusCode:409 });
     await deleteBusinessDayDrafts(client, {
       branchId:branch.id,
       businessDate,
@@ -806,14 +806,14 @@ router.post('/day-close/finalize', async (req, res) => {
   } catch (error) {
     await client.query('ROLLBACK').catch(()=>{});
     console.error('POST /api/tageskasse/day-close/finalize Fehler:', error);
-    return res.status(error.statusCode || 500).json({ message:error.statusCode ? error.message : 'Der GeschÃ¤ftstag konnte nicht abgeschlossen werden.' });
+    return res.status(error.statusCode || 500).json({ message:error.statusCode ? error.message : 'Der Geschäftstag konnte nicht abgeschlossen werden.' });
   } finally { client.release(); }
 });
 
 router.get('/deposit-receipts/open', async (req, res) => {
   try {
     if (!canUseCashModule(req.user)) {
-      return res.status(403).json({ message:'Die Tageskassenabrechnung ist fÃ¼r diesen Benutzer nicht freigegeben.' });
+      return res.status(403).json({ message:'Die Tageskassenabrechnung ist für diesen Benutzer nicht freigegeben.' });
     }
     const branch = await resolveBranch(pool, req);
     const result = await pool.query(`SELECT day.id,
@@ -873,13 +873,13 @@ async function insertReceipt(client, branch, values, employee, secondEmployee) {
 
 router.post('/deposit-receipts/confirm', async (req, res) => {
   if (!canUseCashModule(req.user)) {
-    return res.status(403).json({ message:'Die Tageskassenabrechnung ist fÃ¼r diesen Benutzer nicht freigegeben.' });
+    return res.status(403).json({ message:'Die Tageskassenabrechnung ist für diesen Benutzer nicht freigegeben.' });
   }
   const ids = receiptBusinessDayIds(req.body?.closingIds);
   const validation = validateDepositReceipt(req.body || {});
-  if (!ids) validation.errors.unshift('Mindestens ein gÃ¼ltiger Tagesabschluss muss ausgewÃ¤hlt werden.');
+  if (!ids) validation.errors.unshift('Mindestens ein gültiger Tagesabschluss muss ausgewählt werden.');
   if (!/^\d{4}$/.test(String(req.body?.pin || '')) || !/^\d{4}$/.test(String(req.body?.secondPin || ''))) {
-    validation.errors.push('Bitte beide persÃ¶nlichen PINs eingeben.');
+    validation.errors.push('Bitte beide persönlichen PINs eingeben.');
   }
   if (validation.errors.length) return res.status(400).json({ message:validation.errors.join(' ') });
   if (!consumePinAttempt(req)) return res.status(429).json({ message:'Zu viele PIN-Versuche. Bitte 15 Minuten warten.' });
@@ -891,7 +891,7 @@ router.post('/deposit-receipts/confirm', async (req, res) => {
     const employee = await verifyReceiptEmployee(client, req.body?.pin);
     const secondEmployee = await verifyReceiptEmployee(client, req.body?.secondPin);
     if (employee.id === secondEmployee.id) {
-      throw Object.assign(new Error('Es mÃ¼ssen zwei unterschiedliche Personen bestÃ¤tigen.'), { statusCode:400 });
+      throw Object.assign(new Error('Es müssen zwei unterschiedliche Personen bestätigen.'), { statusCode:400 });
     }
     const days = await client.query(`SELECT day.id,
         TO_CHAR(day.business_date,'YYYY-MM-DD') AS business_date,
@@ -900,7 +900,7 @@ router.post('/deposit-receipts/confirm', async (req, res) => {
       WHERE day.id=ANY($1::bigint[]) AND day.branch_id=$2 AND day.status='finalized'
       ORDER BY day.business_date,day.id FOR UPDATE`, [ids,branch.id]);
     if (days.rows.length !== ids.length) {
-      throw Object.assign(new Error('Mindestens ein ausgewÃ¤hlter Tagesabschluss ist nicht verfÃ¼gbar.'), { statusCode:409 });
+      throw Object.assign(new Error('Mindestens ein ausgewählter Tagesabschluss ist nicht verfügbar.'), { statusCode:409 });
     }
     const linked = await client.query(`SELECT business_day_id
       FROM core.cash_deposit_receipt_business_days
@@ -910,7 +910,7 @@ router.post('/deposit-receipts/confirm', async (req, res) => {
     }
     const expectedTotalCents = days.rows.reduce((sum, row) => sum + Number(row.expected_deposit_cents), 0);
     if (expectedTotalCents !== validation.normalized.receiptTotalCents) {
-      throw Object.assign(new Error('Belegsumme und ausgewÃ¤hlte TagesabschlÃ¼sse stimmen nicht Ã¼berein.'), { statusCode:409 });
+      throw Object.assign(new Error('Belegsumme und ausgewählte Tagesabschlüsse stimmen nicht überein.'), { statusCode:409 });
     }
     const { rows:pending } = await client.query(`SELECT day.id::text AS id
       FROM core.cash_business_days day ${safeBagReleaseJoin}
@@ -966,14 +966,14 @@ router.get('/business-days', async (req, res) => {
     })) });
   } catch (error) {
     console.error('GET /api/tageskasse/business-days Fehler:', error);
-    return res.status(error.statusCode || 500).json({ message:error.statusCode ? error.message : 'Abgeschlossene GeschÃ¤ftstage konnten nicht geladen werden.' });
+    return res.status(error.statusCode || 500).json({ message:error.statusCode ? error.message : 'Abgeschlossene Geschäftstage konnten nicht geladen werden.' });
   }
 });
 
 router.get('/business-days/:date', async (req, res) => {
   try {
     const businessDate = String(req.params.date || '');
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(businessDate)) return res.status(400).json({ message:'Das Datum ist ungÃ¼ltig.' });
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(businessDate)) return res.status(400).json({ message:'Das Datum ist ungültig.' });
     const branch = await resolveBranch(pool, req);
     const result = await pool.query(`SELECT day.final_report,receipt.id AS receipt_id,blind.created_at AS safe_bag_blind_at,
         TO_CHAR(receipt.deposit_date,'YYYY-MM-DD') AS receipt_deposit_date,
@@ -987,7 +987,7 @@ router.get('/business-days/:date', async (req, res) => {
       LEFT JOIN core.cash_deposit_receipts receipt ON receipt.id=link.receipt_id
       LEFT JOIN core.cash_safe_bag_blind_deposits blind ON blind.business_day_id=day.id AND blind.receipt_id=receipt.id
       WHERE day.branch_id=$1 AND day.business_date=$2 AND day.status='finalized'`, [branch.id,businessDate]);
-    if (!result.rows[0]) return res.status(404).json({ message:'FÃ¼r dieses Datum wurde kein abgeschlossener Tagesbericht gefunden.' });
+    if (!result.rows[0]) return res.status(404).json({ message:'Für dieses Datum wurde kein abgeschlossener Tagesbericht gefunden.' });
     const row = result.rows[0];
     const report = enrichFinalReport(row.final_report);
     report.receiptVerified = row.receipt_id != null;
@@ -1016,10 +1016,10 @@ router.get('/closings', async (req, res) => {
   try {
     const branch = await resolveBranch(pool, req);
     const businessDate = String(req.query?.businessDate || '').trim();
-    if (businessDate && !/^\d{4}-\d{2}-\d{2}$/.test(businessDate)) return res.status(400).json({ message:'Das Datum ist ungÃ¼ltig.' });
+    if (businessDate && !/^\d{4}-\d{2}-\d{2}$/.test(businessDate)) return res.status(400).json({ message:'Das Datum ist ungültig.' });
     const values = [branch.id];
     let dateFilter = '';
-    if (businessDate) { values.push(businessDate); dateFilter = `AND c.business_date=$${values.length}`; }
+    if (businessDate) { values.push(businessDate); dateFilter = `AND c.business_date=${values.length}`; }
     const result = await pool.query(`SELECT c.*,responsible.display_name AS responsible_employee_name,
         closer.display_name AS closed_by_name,day.status AS business_day_status,
         EXISTS (SELECT 1 FROM core.cash_drawer_closings newer WHERE newer.corrects_closing_id=c.id) AS superseded
@@ -1041,7 +1041,7 @@ router.get('/closings/:id', async (req, res) => {
   try {
     const branch = await resolveBranch(pool, req);
     const closingId = Number(req.params.id);
-    if (!Number.isInteger(closingId) || closingId <= 0) return res.status(400).json({ message:'Die Abrechnung ist ungÃ¼ltig.' });
+    if (!Number.isInteger(closingId) || closingId <= 0) return res.status(400).json({ message:'Die Abrechnung ist ungültig.' });
     const result = await pool.query(`SELECT c.*,responsible.display_name AS responsible_employee_name,
         closer.display_name AS closed_by_name,day.status AS business_day_status,
         EXISTS (SELECT 1 FROM core.cash_drawer_closings newer WHERE newer.corrects_closing_id=c.id) AS superseded
@@ -1066,7 +1066,7 @@ router.post('/pin/verify', async (req, res) => {
     if (pin === '0000') {
       return res.status(409).json({
         code: 'PIN_CHANGE_REQUIRED',
-        message: 'Bitte zuerst einen persÃ¶nlichen PIN festlegen.',
+        message: 'Bitte zuerst einen persönlichen PIN festlegen.',
       });
     }
 
@@ -1079,26 +1079,26 @@ router.post('/pin/verify', async (req, res) => {
     if (matches.length > 1) {
       return res.status(409).json({
         code: 'PIN_AMBIGUOUS',
-        message: 'Dieser PIN ist mehreren Mitarbeitern zugeordnet. Bitte die betroffenen PINs in der Verwaltung zurÃ¼cksetzen.',
+        message: 'Dieser PIN ist mehreren Mitarbeitern zugeordnet. Bitte die betroffenen PINs in der Verwaltung zurücksetzen.',
       });
     }
     const matched = matches[0];
-    if (!matched) return res.status(401).json({ message: 'PIN ungÃ¼ltig.' });
-    if (excludedId && Number(matched.id) === excludedId) return res.status(400).json({ message: 'FÃ¼r diese NachzÃ¤hlung muss eine andere Person ihren PIN eingeben.' });
+    if (!matched) return res.status(401).json({ message: 'PIN ungültig.' });
+    if (excludedId && Number(matched.id) === excludedId) return res.status(400).json({ message: 'Für diese Nachzählung muss eine andere Person ihren PIN eingeben.' });
 
     clearPinAttempts(req);
     await pool.query('UPDATE core.filiale_pins SET failed_attempts=0,locked_until=NULL,last_failed_at=NULL,last_used_at=NOW() WHERE id=$1', [matched.id]);
     return res.json({ employee: { id: Number(matched.id), name: matched.display_name, proofToken: signPinProof(matched, branch.id) } });
   } catch (error) {
     console.error('POST /api/tageskasse/pin/verify Fehler:', error);
-    return res.status(error.statusCode || 500).json({ message: error.statusCode ? error.message : 'PIN konnte nicht geprÃ¼ft werden.' });
+    return res.status(error.statusCode || 500).json({ message: error.statusCode ? error.message : 'PIN konnte nicht geprüft werden.' });
   }
 });
 
 router.get('/previous-closing', async (req, res) => {
   try {
     const drawerNumber = Number(req.query?.drawer);
-    if (![1, 2].includes(drawerNumber)) return res.status(400).json({ message: 'Bitte Lade 1 oder Lade 2 auswÃ¤hlen.' });
+    if (![1, 2].includes(drawerNumber)) return res.status(400).json({ message: 'Bitte Lade 1 oder Lade 2 auswählen.' });
     const branch = await resolveBranch(pool, req);
     const businessDate = resolveCashBusinessDate(req);
     const closing = await loadImmediatePreviousClosing(pool, branch.id, drawerNumber, businessDate);
@@ -1148,7 +1148,7 @@ router.get('/day-overview', async (req, res) => {
     });
   } catch (error) {
     console.error('GET /api/tageskasse/day-overview Fehler:', error);
-    return res.status(error.statusCode || 500).json({ message:error.statusCode ? error.message : 'Der laufende GeschÃ¤ftstag konnte nicht geladen werden.' });
+    return res.status(error.statusCode || 500).json({ message:error.statusCode ? error.message : 'Der laufende Geschäftstag konnte nicht geladen werden.' });
   }
 });
 
@@ -1160,7 +1160,7 @@ router.post('/opening-counts', async (req, res) => {
     const businessDate = resolveCashBusinessDate(req);
     await ensureBusinessDayOpen(client, branch.id, businessDate);
     const drawerNumber = Number(req.body?.drawerNumber);
-    if (![1, 2].includes(drawerNumber)) throw Object.assign(new Error('Bitte Lade 1 oder Lade 2 auswÃ¤hlen.'), { statusCode: 400 });
+    if (![1, 2].includes(drawerNumber)) throw Object.assign(new Error('Bitte Lade 1 oder Lade 2 auswählen.'), { statusCode: 400 });
     await client.query('SELECT pg_advisory_xact_lock($1,$2)', [branch.id,drawerNumber]);
     const activeResult = await client.query(`SELECT o.id,o.drawer_number,o.employee_pin_id,employee.display_name AS employee_name,o.completed_at
       FROM core.cash_drawer_opening_counts o
@@ -1176,7 +1176,7 @@ router.post('/opening-counts', async (req, res) => {
     const proofIds = rawAttempts.map((attempt) => verifyPinProof(attempt?.proofToken, branch.id));
     const pins = proofIds.length ? await client.query('SELECT id,display_name FROM core.filiale_pins WHERE is_active=true AND id=ANY($1::bigint[])', [proofIds]) : { rows: [] };
     const pinById = new Map(pins.rows.map((row) => [Number(row.id), row]));
-    if (proofIds.some((id) => !pinById.has(id))) throw Object.assign(new Error('Mindestens eine bestÃ¤tigte Mitarbeiter-PIN ist nicht mehr aktiv.'), { statusCode: 409 });
+    if (proofIds.some((id) => !pinById.has(id))) throw Object.assign(new Error('Mindestens eine bestätigte Mitarbeiter-PIN ist nicht mehr aktiv.'), { statusCode: 409 });
 
     const preparedInput = { ...req.body, drawerNumber, attempts: rawAttempts.map((attempt, index) => ({
       counts: attempt.counts,
@@ -1226,7 +1226,7 @@ router.post('/opening-counts', async (req, res) => {
     await client.query('ROLLBACK').catch(() => {});
     console.error('POST /api/tageskasse/opening-counts Fehler:', error);
     return res.status(error.statusCode || 500).json({
-      message:error.statusCode ? error.message : 'Die EinzÃ¤hlung konnte nicht gespeichert werden.',
+      message:error.statusCode ? error.message : 'Die Einzählung konnte nicht gespeichert werden.',
       code:error.code || undefined,
       activeOpening:error.activeOpening ? {
         id:Number(error.activeOpening.id), drawerNumber:Number(error.activeOpening.drawer_number),
@@ -1245,10 +1245,10 @@ router.post('/closing-context', async (req, res) => {
     const businessDate = resolveCashBusinessDate(req);
     await ensureBusinessDayOpen(pool, branch.id, businessDate);
     const drawerNumber = Number(req.body?.drawerNumber);
-    if (![1, 2].includes(drawerNumber)) return res.status(400).json({ message: 'Bitte Lade 1 oder Lade 2 auswÃ¤hlen.' });
+    if (![1, 2].includes(drawerNumber)) return res.status(400).json({ message: 'Bitte Lade 1 oder Lade 2 auswählen.' });
     const closedByPinId = verifyPinProof(req.body?.proofToken, branch.id);
     const responsibleEmployeePinId = req.body?.responsibleEmployeeId == null ? closedByPinId : Number(req.body.responsibleEmployeeId);
-    if (!Number.isInteger(responsibleEmployeePinId) || responsibleEmployeePinId <= 0) return res.status(400).json({ message:'Bitte wÃ¤hle den verantwortlichen Kassierer aus.' });
+    if (!Number.isInteger(responsibleEmployeePinId) || responsibleEmployeePinId <= 0) return res.status(400).json({ message:'Bitte wähle den verantwortlichen Kassierer aus.' });
     const employees = await pool.query(`SELECT id,display_name FROM core.filiale_pins
       WHERE id=ANY($1::bigint[]) AND is_active=true`, [[closedByPinId,responsibleEmployeePinId]]);
     const employeeById = new Map(employees.rows.map((row)=>[Number(row.id),row]));
@@ -1278,7 +1278,7 @@ router.post('/closing-context', async (req, res) => {
     });
   } catch (error) {
     console.error('POST /api/tageskasse/closing-context Fehler:', error);
-    return res.status(error.statusCode || 500).json({ message: error.statusCode ? error.message : 'Die passende EinzÃ¤hlung konnte nicht geprÃ¼ft werden.' });
+    return res.status(error.statusCode || 500).json({ message: error.statusCode ? error.message : 'Die passende Einzählung konnte nicht geprüft werden.' });
   }
 });
 
@@ -1292,7 +1292,7 @@ router.post('/closings', async (req, res) => {
     await client.query('SELECT pg_advisory_xact_lock($1,$2)', [branch.id,424242]);
     await client.query('SELECT pg_advisory_xact_lock($1,$2)', [branch.id,0]);
     const responsibleEmployeePinId = Number(req.body?.responsibleEmployeeId);
-    if (!Number.isInteger(responsibleEmployeePinId) || responsibleEmployeePinId <= 0) throw Object.assign(new Error('Bitte wÃ¤hle den verantwortlichen Kassierer aus.'), { statusCode:400 });
+    if (!Number.isInteger(responsibleEmployeePinId) || responsibleEmployeePinId <= 0) throw Object.assign(new Error('Bitte wähle den verantwortlichen Kassierer aus.'), { statusCode:400 });
 
     let checked;
     try {
@@ -1313,7 +1313,7 @@ router.post('/closings', async (req, res) => {
     let opening = null;
     if (req.body?.openingCountId != null) {
       const openingId = Number(req.body.openingCountId);
-      if (!Number.isInteger(openingId) || openingId <= 0) throw Object.assign(new Error('Die zugeordnete EinzÃ¤hlung ist ungÃ¼ltig.'), { statusCode: 400 });
+      if (!Number.isInteger(openingId) || openingId <= 0) throw Object.assign(new Error('Die zugeordnete Einzählung ist ungültig.'), { statusCode: 400 });
       const result = await client.query(`SELECT o.id,o.opening_balance_cents
         FROM core.cash_drawer_opening_counts o
         WHERE o.id=$1 AND o.branch_id=$2 AND o.drawer_number=$3 AND o.employee_pin_id=$4
@@ -1323,9 +1323,9 @@ router.post('/closings', async (req, res) => {
           AND NOT EXISTS (SELECT 1 FROM core.cash_drawer_closings c WHERE c.opening_count_id=o.id)
         FOR UPDATE`, [openingId, branch.id, checked.drawerNumber, responsibleEmployeePinId, businessDate]);
       opening = result.rows[0];
-      if (!opening) throw Object.assign(new Error('Die passende EinzÃ¤hlung ist nicht mehr verfÃ¼gbar. Bitte den Vorgang neu beginnen.'), { statusCode: 409 });
+      if (!opening) throw Object.assign(new Error('Die passende Einzählung ist nicht mehr verfügbar. Bitte den Vorgang neu beginnen.'), { statusCode: 409 });
     } else if (req.body?.proceededWithoutOpening !== true) {
-      throw Object.assign(new Error('Die fehlende EinzÃ¤hlung muss ausdrÃ¼cklich bestÃ¤tigt werden.'), { statusCode: 400 });
+      throw Object.assign(new Error('Die fehlende Einzählung muss ausdrücklich bestätigt werden.'), { statusCode: 400 });
     }
 
     const previousBabTotalCents = await loadAccumulatedBabCents(client, branch.id, businessDate);
@@ -1381,13 +1381,13 @@ router.post('/closings/:id/corrections', async (req, res) => {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    if (!canCorrectCashClosing(req.user?.role)) throw Object.assign(new Error('Nur Filialleitung und freigegebene FÃ¼hrungsrollen dÃ¼rfen Korrekturen anlegen.'), { statusCode:403 });
+    if (!canCorrectCashClosing(req.user?.role)) throw Object.assign(new Error('Nur Filialleitung und freigegebene Führungsrollen dürfen Korrekturen anlegen.'), { statusCode:403 });
     const branch = await resolveBranch(client, req);
     const sourceId = Number(req.params.id);
-    if (!Number.isInteger(sourceId) || sourceId <= 0) throw Object.assign(new Error('Die zu korrigierende Abrechnung ist ungÃ¼ltig.'), { statusCode:400 });
+    if (!Number.isInteger(sourceId) || sourceId <= 0) throw Object.assign(new Error('Die zu korrigierende Abrechnung ist ungültig.'), { statusCode:400 });
     const closedByPinId = verifyPinProof(req.body?.proofToken, branch.id);
     const closer = await client.query(`SELECT id,display_name FROM core.filiale_pins WHERE id=$1 AND is_active=true LIMIT 1`, [closedByPinId]);
-    if (!closer.rows[0]) throw Object.assign(new Error('Der bestÃ¤tigte Mitarbeiter ist nicht mehr aktiv.'), { statusCode:409 });
+    if (!closer.rows[0]) throw Object.assign(new Error('Der bestätigte Mitarbeiter ist nicht mehr aktiv.'), { statusCode:409 });
     let checked;
     try { checked = validateCashCorrection(req.body); }
     catch (validationError) { throw Object.assign(validationError, { statusCode:400 }); }
@@ -1397,10 +1397,10 @@ router.post('/closings/:id/corrections', async (req, res) => {
       FROM core.cash_drawer_closings c WHERE c.id=$1 AND c.branch_id=$2 FOR SHARE`, [sourceId,branch.id]);
     const source = sourceResult.rows[0];
     if (!source) throw Object.assign(new Error('Die zu korrigierende Abrechnung wurde nicht gefunden.'), { statusCode:404 });
-    if (source.superseded) throw Object.assign(new Error('Diese Abrechnung wurde bereits korrigiert. Bitte Ã¶ffne die neueste Revision.'), { statusCode:409 });
+    if (source.superseded) throw Object.assign(new Error('Diese Abrechnung wurde bereits korrigiert. Bitte öffne die neueste Revision.'), { statusCode:409 });
     const requestedDate = resolveCashBusinessDate(req);
     if (normalizeCashBusinessDate(source.business_date) !== requestedDate) {
-      throw Object.assign(new Error('Die Korrektur gehÃ¶rt nicht zum ausgewÃ¤hlten GeschÃ¤ftstag.'), { statusCode:409 });
+      throw Object.assign(new Error('Die Korrektur gehört nicht zum ausgewählten Geschäftstag.'), { statusCode:409 });
     }
     await ensureBusinessDayOpen(client, branch.id, source.business_date);
 
@@ -1507,7 +1507,7 @@ router.get('/coin-pickups', async (req, res) => {
 });
 
 async function prepareCoinPickup(client, ctx, body, receipt) {
-  if (!verifyCoinCountWindow(ctx, body.countWindow)) throw problem('Bitte die TresorzÃ¤hlung neu starten.', 409);
+  if (!verifyCoinCountWindow(ctx, body.countWindow)) throw problem('Bitte die Tresorzählung neu starten.', 409);
   const countedAt = body.countWindow.countedAt;
   if (!Number.isSafeInteger(body.count?.looseMoneyCents) || body.count.looseMoneyCents < 0) {
     throw problem('Bitte loses Geld eingeben.');
@@ -1523,10 +1523,10 @@ async function prepareCoinPickup(client, ctx, body, receipt) {
     coinRollCounts: body.count.rollCounts,
     banknoteCounts: body.count.noteCounts,
   });
-  if (!Number.isSafeInteger(count.countedTotalCents)) throw problem('Der Tresorbestand ist ungÃ¼ltig.');
+  if (!Number.isSafeInteger(count.countedTotalCents)) throw problem('Der Tresorbestand ist ungültig.');
   const balance = await loadCoinPickupBalance(client, ctx, receipt, countedAt);
-  if (!balance.receiptBeforeCount) throw problem('Der Beleg muss vor Beginn der TresorzÃ¤hlung ausgestellt worden sein.', 409);
-  if (balance.changedAfterCountStarted) throw problem('Der Tresorstand wurde inzwischen verÃ¤ndert. Bitte startet die ZÃ¤hlung neu.', 409);
+  if (!balance.receiptBeforeCount) throw problem('Der Beleg muss vor Beginn der Tresorzählung ausgestellt worden sein.', 409);
+  if (balance.changedAfterCountStarted) throw problem('Der Tresorstand wurde inzwischen verändert. Bitte startet die Zählung neu.', 409);
   return { count, balance, countedAt };
 }
 
@@ -1546,7 +1546,7 @@ router.post('/coin-pickups', async (req, res) => {
   const validation = validateDepositReceipt(body.receipt || {});
   if (validation.errors.length) return res.status(400).json({ message: validation.errors.join(' ') });
   if (!/^\d{4}$/.test(String(body.receipt?.pin || '')) || !/^\d{4}$/.test(String(body.receipt?.secondPin || ''))) {
-    return res.status(400).json({ message: 'Bitte beide persÃ¶nlichen PINs eingeben.' });
+    return res.status(400).json({ message: 'Bitte beide persönlichen PINs eingeben.' });
   }
   if (!consumePinAttempt(req)) return res.status(429).json({ message: 'Zu viele PIN-Versuche. Bitte 15 Minuten warten.' });
   const client = await pool.connect();
@@ -1555,7 +1555,7 @@ router.post('/coin-pickups', async (req, res) => {
     const ctx = await coinPickupContext(client, req);
     const employee = await verifyReceiptEmployee(client, body.receipt.pin);
     const secondEmployee = await verifyReceiptEmployee(client, body.receipt.secondPin);
-    if (employee.id === secondEmployee.id) throw problem('Es mÃ¼ssen zwei unterschiedliche Personen bestÃ¤tigen.');
+    if (employee.id === secondEmployee.id) throw problem('Es müssen zwei unterschiedliche Personen bestätigen.');
     await client.query('SELECT pg_advisory_xact_lock($1,$2)', [ctx.branchId,424242]);
     const { count, balance, countedAt } = await prepareCoinPickup(client, ctx, body, validation.normalized);
     const receipt = await insertReceipt(client, { id:ctx.branchId }, validation.normalized, employee, secondEmployee);
@@ -1587,14 +1587,14 @@ function bankReleaseDay(row) {
 }
 
 async function loadBankReleaseDay(queryable, branchId, dayId) {
-  if (!validCashDayId(dayId)) throw problem('Der GeschÃ¤ftstag ist ungÃ¼ltig.');
+  if (!validCashDayId(dayId)) throw problem('Der Geschäftstag ist ungültig.');
   const { rows:[row] } = await queryable.query(`SELECT d.id,d.business_date,d.final_report,
     ${storedDepositSafeOpened('d')} AS deposit_safe_opened,
     r.details AS release_details,r.created_at AS released_at,
     EXISTS (SELECT 1 FROM core.cash_deposit_receipt_business_days link WHERE link.business_day_id=d.id) AS deposit_completed
     FROM core.cash_business_days d LEFT JOIN core.cash_bank_releases r ON r.business_day_id=d.id
     WHERE d.branch_id=$1 AND d.id=$2 AND d.status='finalized'`, [branchId, dayId]);
-  if (!row) throw problem('Der abgeschlossene GeschÃ¤ftstag wurde nicht gefunden.', 404);
+  if (!row) throw problem('Der abgeschlossene Geschäftstag wurde nicht gefunden.', 404);
   return { ...bankReleaseDay(row), depositCompleted:row.deposit_completed };
 }
 
@@ -1660,7 +1660,7 @@ router.get('/safe-differences', async (req, res) => {
 
 router.post('/safe-differences/:id/resolve', async (req, res) => {
   if (!mayResolveSafeDifference(req.user)) return res.sendStatus(403);
-  if (!validCashDayId(req.params.id)) return res.status(400).json({ message:'Ungültige Tresorzählung.' });
+  if (!validCashDayId(req.params.id)) return res.status(400).json({ message:'Ung�ltige Tresorz�hlung.' });
   try {
     const { rows:[count] } = await pool.query(`SELECT c.* FROM core.cash_safe_counts c
       ${safeDifferenceJoin} WHERE c.id=$1 AND ${safeDifferenceCondition}`, [req.params.id]);
@@ -1670,7 +1670,7 @@ router.post('/safe-differences/:id/resolve', async (req, res) => {
       (safe_count_id,actor_user_id,actor_name,actual_cents,target_cents,reason)
       VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING RETURNING resolved_at`,
     [count.id,req.user.id,req.user.name,actual,target,reason]);
-    if (!saved.rowCount) return res.status(409).json({ message:'Diese Tresordifferenz wurde bereits geklärt.' });
+    if (!saved.rowCount) return res.status(409).json({ message:'Diese Tresordifferenz wurde bereits gekl�rt.' });
     notifySafeDifferences(count.branch_id);
     return res.json({ resolvedAt:saved.rows[0].resolved_at });
   } catch (error) { return safeDifferenceError(res,error); }
@@ -1704,16 +1704,16 @@ router.post('/bank-releases/:dayId', async (req, res) => {
   try {
     await client.query('BEGIN');
     const branch = await resolveBranch(client, req);
-    if (!validCashDayId(req.params.dayId)) throw problem('Der GeschÃ¤ftstag ist ungÃ¼ltig.');
+    if (!validCashDayId(req.params.dayId)) throw problem('Der Geschäftstag ist ungültig.');
     const lock = await client.query(`SELECT id FROM core.cash_business_days
       WHERE id=$1 AND branch_id=$2 AND status='finalized' FOR UPDATE`, [req.params.dayId, branch.id]);
-    if (!lock.rowCount) throw problem('Der abgeschlossene GeschÃ¤ftstag wurde nicht gefunden.', 404);
+    if (!lock.rowCount) throw problem('Der abgeschlossene Geschäftstag wurde nicht gefunden.', 404);
     const day = await loadBankReleaseDay(client, branch.id, req.params.dayId);
     if (day.release) {
       await client.query('COMMIT');
       return res.json({ release:day.release });
     }
-    if (day.depositCompleted) throw problem('FÃ¼r diesen GeschÃ¤ftstag liegt bereits ein Einzahlungsbeleg vor.', 409);
+    if (day.depositCompleted) throw problem('Für diesen Geschäftstag liegt bereits ein Einzahlungsbeleg vor.', 409);
     const details = { ...bankReleaseDetails(day, req.body ?? {}, req.user), releasedBy:req.user.name };
     const { rows:[entry] } = await client.query(`INSERT INTO core.cash_bank_releases
       (business_day_id,released_by_user_id,details) VALUES ($1,$2,$3::jsonb) RETURNING created_at`,
@@ -1748,7 +1748,7 @@ router.get('/independent-recounts', async (req, res) => {
       FROM core.cash_independent_recounts WHERE branch_id=$1 ORDER BY created_at DESC,id DESC`, [branch.id]);
     res.setHeader('Cache-Control','no-store');
     return res.json({ reports:rows });
-  } catch (error) { return sendError(res, error, 'NachzÃ¤hlungen konnten nicht geladen werden.'); }
+  } catch (error) { return sendError(res, error, 'Nachzählungen konnten nicht geladen werden.'); }
 });
 
 router.post('/independent-recounts', async (req, res) => {
@@ -1764,7 +1764,7 @@ router.post('/independent-recounts', async (req, res) => {
       VALUES ($1,$2,$3,$4,$5::jsonb) RETURNING id,business_date,counted_by_name,details,created_at`,
     [branch.id,businessDate,req.user.id,req.user.name,JSON.stringify(details)]);
     return res.status(201).json({ report });
-  } catch (error) { return sendError(res, error, 'NachzÃ¤hlung konnte nicht gespeichert werden.'); }
+  } catch (error) { return sendError(res, error, 'Nachzählung konnte nicht gespeichert werden.'); }
 });
 
 module.exports = router;
