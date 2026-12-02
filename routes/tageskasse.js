@@ -1019,7 +1019,7 @@ router.get('/closings', async (req, res) => {
     if (businessDate && !/^\d{4}-\d{2}-\d{2}$/.test(businessDate)) return res.status(400).json({ message:'Das Datum ist ungÃ¼ltig.' });
     const values = [branch.id];
     let dateFilter = '';
-    if (businessDate) { values.push(businessDate); dateFilter = `AND c.business_date=${values.length}`; }
+    if (businessDate) { values.push(businessDate); dateFilter = `AND c.business_date=$${values.length}`; }
     const result = await pool.query(`SELECT c.*,responsible.display_name AS responsible_employee_name,
         closer.display_name AS closed_by_name,day.status AS business_day_status,
         EXISTS (SELECT 1 FROM core.cash_drawer_closings newer WHERE newer.corrects_closing_id=c.id) AS superseded
@@ -1660,7 +1660,7 @@ router.get('/safe-differences', async (req, res) => {
 
 router.post('/safe-differences/:id/resolve', async (req, res) => {
   if (!mayResolveSafeDifference(req.user)) return res.sendStatus(403);
-  if (!validCashDayId(req.params.id)) return res.status(400).json({ message:'Ungï¿½ltige Tresorzï¿½hlung.' });
+  if (!validCashDayId(req.params.id)) return res.status(400).json({ message:'Ungültige Tresorzählung.' });
   try {
     const { rows:[count] } = await pool.query(`SELECT c.* FROM core.cash_safe_counts c
       ${safeDifferenceJoin} WHERE c.id=$1 AND ${safeDifferenceCondition}`, [req.params.id]);
@@ -1670,7 +1670,7 @@ router.post('/safe-differences/:id/resolve', async (req, res) => {
       (safe_count_id,actor_user_id,actor_name,actual_cents,target_cents,reason)
       VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING RETURNING resolved_at`,
     [count.id,req.user.id,req.user.name,actual,target,reason]);
-    if (!saved.rowCount) return res.status(409).json({ message:'Diese Tresordifferenz wurde bereits geklï¿½rt.' });
+    if (!saved.rowCount) return res.status(409).json({ message:'Diese Tresordifferenz wurde bereits geklärt.' });
     notifySafeDifferences(count.branch_id);
     return res.json({ resolvedAt:saved.rows[0].resolved_at });
   } catch (error) { return safeDifferenceError(res,error); }
