@@ -1,6 +1,6 @@
 const express = require('express');
 const { berlinBusinessDate } = require('../lib/businessDatePolicy');
-const { dailyAverageReceiptCents, isSalesDate } = require('../lib/dashboardSales');
+const { dailyAverageReceiptCents, isSalesDate, nextSalesEntryDate } = require('../lib/dashboardSales');
 
 const MAX_INTEGER = 2147483647;
 const entryProblem = (status, message) => Object.assign(new Error(message), { status });
@@ -60,8 +60,24 @@ function createDashboardManualSalesRouter({ pool, verifyToken }) {
     };
   }
 
-  function dayPayload(rows) {
-    return { entries: rows.map(row => ({ branchId: row.branch_id, branchName: row.branch_name, ...payload(row) })) };
+  function dayPayload(rows, nextBusinessDate) {
+    return {
+      entries: rows.map(row => ({ branchId: row.branch_id, branchName: row.branch_name, ...payload(row) })),
+      nextBusinessDate,
+    };
+  }
+
+  function nextBusinessDay(db, businessDate) {
+    return nextSalesEntryDate(businessDate, berlinBusinessDate(), async candidate => {
+      const { rows } = await db.query(`
+        SELECT EXISTS (
+          SELECT 1 FROM controlling.dashboard_sales_daily_values v
+          JOIN public.filialen f ON f.id = v.filiale_id AND f.aktiv = true
+          WHERE v.business_date = $1::date AND v.daily_revenue_cents > 0
+        ) AS has_revenue
+      `, [candidate]);
+      return rows[0].has_revenue;
+    });
   }
 
   function failure(res, error, message) {
@@ -110,7 +126,9 @@ function createDashboardManualSalesRouter({ pool, verifyToken }) {
       ? next() : res.status(400).json({ message: 'Der Geschäftstag ist ungültig.' }))
     .get(async (req, res) => {
       try {
-        return res.json(dayPayload(await load(pool, null, req.params.businessDate)));
+        const { businessDate } = req.params;
+        const rows = await load(pool, null, businessDate);
+        return res.json(dayPayload(rows, await nextBusinessDay(pool, businessDate)));
       } catch (error) {
         return failure(res, error, 'Tageswerte konnten nicht geladen werden.');
       }
@@ -136,8 +154,9 @@ function createDashboardManualSalesRouter({ pool, verifyToken }) {
         for (const entry of [...entries].sort((a, b) => a.branchId - b.branchId)) {
           byId.set(entry.branchId, await save(client, byId.get(entry.branchId), businessDate, entry, req.user.id));
         }
+        const nextBusinessDate = await nextBusinessDay(client, businessDate);
         await client.query('COMMIT');
-        return res.json(dayPayload(rows.map(row => byId.get(row.branch_id))));
+        return res.json(dayPayload(rows.map(row => byId.get(row.branch_id)), nextBusinessDate));
       } catch (error) {
         if (client) {
           try { await client.query('ROLLBACK'); } catch (rollbackError) { releaseError = rollbackError; }
