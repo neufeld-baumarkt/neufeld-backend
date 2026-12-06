@@ -1,4 +1,4 @@
-const { comparisonDates, isSalesDate, previousSalesDate, salesDays, salesPeriodRange, salesPeriodReport } = require('../lib/dashboardSales');
+const { comparisonDates, dailyAverageReceiptCents, isSalesDate, previousSalesDate, salesDays, salesPeriodRange, salesPeriodReport } = require('../lib/dashboardSales');
 const { closedSalesHoliday } = require('../lib/nrwSalesHolidays');
 const { canEnterDashboardSales, createDashboardManualSalesRouter } = require('./dashboardManualSales');
 
@@ -66,7 +66,9 @@ function mountDailySales(app, { pool, verifyToken }) {
             ? null : {
               revenueCents: salesNumber(row.revenue_cents),
               customerCount: salesNumber(row.customer_count),
-              averageReceiptCents: salesNumber(row.average_receipt_cents),
+              averageReceiptCents: dailyAverageReceiptCents(
+                salesNumber(row.revenue_cents), salesNumber(row.customer_count), salesNumber(row.average_receipt_cents)
+              ),
             },
           ...(closedHoliday ? { closedHoliday } : {}),
         };
