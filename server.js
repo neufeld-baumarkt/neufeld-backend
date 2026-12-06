@@ -195,6 +195,7 @@ app.use('/api/cashflow', cashflowRoutes);
 app.use('/api/controlling', controllingRoutes);
 app.use('/api/qlik', createQlikImportRouter({ pool, secret: process.env.QLIK_IMPORT_SECRET }));
 app.use('/api/eurocontrol', createEuroControlRouter({ pool, secret: process.env.EUROCONTROL_IMPORT_SECRET }));
+require('./routes/dailySales').mountDailySales(app, { pool, verifyToken });
 app.use('/api/tageskasse', tageskasseRoutes);
 // Keep the legacy safe-count router as a fallback only. V2.1 owns the
 // /safe-counts endpoints and must be allowed to handle them first.
