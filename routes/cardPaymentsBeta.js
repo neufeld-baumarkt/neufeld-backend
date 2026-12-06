@@ -6,7 +6,7 @@ const types = ['EC_CASH', 'KREDITKARTE'];
 const statusQuery = `
   SELECT f.name AS branch, to_char(days.day, 'YYYY-MM-DD') AS day, kind.code,
          q.id IS NOT NULL AS imported,
-         COALESCE(review.event_type='BESTAETIGT' AND review.actor_user_id=$3, false) AS reviewed,
+         COALESCE(review.event_type='BESTAETIGT' AND review.actor_user_id=ANY($3::integer[]), false) AS reviewed,
          EXISTS (
            SELECT 1 FROM controlling.payment_transfer_match_items item
            JOIN controlling.payment_transfer_matches m ON m.id=item.match_id AND m.status='bestaetigt'
@@ -66,7 +66,7 @@ function mountCardPaymentsBeta(app, { pool, env, verifyToken, now = () => new Da
     const week = sellingWeek(today, req.query.week);
     if (!week) return res.status(400).json({ message: 'Bitte den Montag der Kalenderwoche als ISO-Datum angeben.' });
     try {
-      const { rows } = await pool.query(statusQuery, [week.days, branches, ids[1]]);
+      const { rows } = await pool.query(statusQuery, [week.days, branches, ids]);
       const values = new Map(rows.map(row => [`${row.branch}|${row.code}|${row.day}`, row]));
       return res.json({ ...week, branches: branches.map(branch => ({
         branch, rows: types.map(code => ({
