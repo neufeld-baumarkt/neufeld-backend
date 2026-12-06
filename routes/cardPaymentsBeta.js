@@ -1,4 +1,5 @@
 const { berlinDate, sellingWeek } = require('../lib/sellingWeek');
+const { streamAlexModule2Changes } = require('../lib/alexModule2LiveSync');
 
 const branches = ['Ahaus', 'Telgte', 'Vreden', 'Münster'];
 const types = ['EC_CASH', 'KREDITKARTE'];
@@ -59,9 +60,22 @@ function mountCardPaymentsBeta(app, { pool, env, verifyToken, now = () => new Da
     console.error('Kartenzahlungsbeta benötigt drei unterschiedliche, gültige Benutzer-IDs.');
     return;
   }
-  app.get('/api/card-payments-beta', verifyToken(), async (req, res) => {
+  function requireViewer(req, res, next) {
     res.set('Cache-Control', 'private, no-store');
     if (!ids.includes(String(req.user?.id))) return res.sendStatus(404);
+    return next();
+  }
+
+  app.get('/api/card-payments-beta/changes', verifyToken(), requireViewer, async (req, res) => {
+    try {
+      await streamAlexModule2Changes({ pool, req, res });
+    } catch (error) {
+      console.error('Kartenstatus-Liveverbindung fehlgeschlagen:', error.code || error.name);
+      if (!res.headersSent && !res.destroyed) res.sendStatus(503);
+    }
+  });
+
+  app.get('/api/card-payments-beta', verifyToken(), requireViewer, async (req, res) => {
     const today = berlinDate.format(now());
     const week = sellingWeek(today, req.query.week);
     if (!week) return res.status(400).json({ message: 'Bitte den Montag der Kalenderwoche als ISO-Datum angeben.' });

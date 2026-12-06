@@ -5,6 +5,8 @@ const jwt = require('jsonwebtoken');
 const { createVerifyToken } = require('../middleware/verifyToken');
 const { sellingWeek } = require('../lib/sellingWeek');
 const { cardStatus, mountCardPaymentsBeta } = require('./cardPaymentsBeta');
+const { EventEmitter } = require('node:events');
+const { CHANNEL } = require('../lib/alexModule2LiveSync');
 
 test('Berlin selling weeks cross the ISO week-year boundary and reject invalid dates', () => {
   const last = sellingWeek('2027-01-01');
@@ -37,7 +39,16 @@ test('direct HTTP access requires one of three stable session IDs and returns st
   const roles = { 101: 'Admin', 102: 'Supervisor', 103: 'Geschäftsführer', 104: 'Admin' };
   const secret = ['sandbox', 'cards', 'http', 'key'].join('-');
   let statusReads = 0;
+  let streamConnections = 0;
+  const listener = new EventEmitter();
+  const listenerQueries = [];
+  listener.query = async sql => listenerQueries.push(sql);
+  const released = new Promise(resolve => { listener.release = resolve; });
   const pool = {
+    async connect() {
+      streamConnections++;
+      return listener;
+    },
     async query(sql, params) {
       if (sql.includes('FROM public.users')) {
         const id = params[0];
@@ -47,7 +58,8 @@ test('direct HTTP access requires one of three stable session IDs and returns st
       assert.match(sql, /canonical_daily_metric_values/);
       assert.match(sql, /payment_review_events/);
       assert.match(sql, /payment_transfer_match_items/);
-      assert.equal(params[2], '102');
+      assert.match(sql, /review\.actor_user_id=ANY\(\$3::integer\[\]\)/);
+      assert.deepEqual(params[2], ['101', '102', '103']);
       return { rows: [{ branch: 'Ahaus', day: params[0][0], code: 'EC_CASH',
         imported: true, reviewed: true, matched: true, amount: 100 }] };
     },
@@ -62,8 +74,9 @@ test('direct HTTP access requires one of three stable session IDs and returns st
   });
   t.after(() => new Promise(resolve => server.close(resolve)));
   const url = `http://127.0.0.1:${server.address().port}/api/card-payments-beta`;
-  const request = (id, query = '') => fetch(url + query, {
+  const request = (id, query = '', signal) => fetch(url + query, {
     headers: id ? { Authorization: 'Bearer ' + jwt.sign({ id, tokenVersion: 0, sessionEpoch: 0 }, secret, { expiresIn: '5m' }) } : {},
+    signal,
   });
   assert.equal((await request()).status, 401);
   assert.equal((await request(104)).status, 404);
@@ -83,4 +96,23 @@ test('direct HTTP access requires one of three stable session IDs and returns st
   }
   const next = await (await request(101, '?week=2027-01-04')).json();
   assert.equal(next.week, 1);
+
+  assert.equal((await request(null, '/changes')).status, 401);
+  assert.equal((await request(104, '/changes')).status, 404);
+  assert.equal(streamConnections, 0);
+
+  const connection = new AbortController();
+  try {
+    const response = await request(103, '/changes', connection.signal);
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get('content-type'), /text\/event-stream/);
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+    assert.match((await reader.read()).value, /event: ready/);
+    listener.emit('notification', { channel: CHANNEL, payload: '{"table":"payment_days"}' });
+    assert.match((await reader.read()).value, /event: change/);
+  } finally {
+    connection.abort();
+  }
+  await released;
+  assert.deepEqual(listenerQueries, [`LISTEN ${CHANNEL}`, `UNLISTEN ${CHANNEL}`]);
 });
