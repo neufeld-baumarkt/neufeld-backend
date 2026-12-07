@@ -4,6 +4,7 @@ const pool = require('../db');
 const verifyToken = require('../middleware/verifyToken');
 const { streamAlexModule2Changes } = require('../lib/alexModule2LiveSync');
 const { ALEX3_QLIK_METRICS, buildAlex3Month } = require('../lib/alexModule3');
+const { buildHoreYear } = require('../lib/alexModule4');
 const {
   parseMonth,
   parseYear,
@@ -371,6 +372,69 @@ router.get('/ec-cash/month', verifyToken(), async (req, res) => {
     });
   } finally {
     if (client) client.release();
+  }
+});
+
+router.get('/alex4/hore', verifyToken(), async (req, res) => {
+  if (!hasAccess(req)) return res.status(403).json({ ok: false, message: 'Zugriff verweigert.' });
+  let year;
+  try {
+    year = parseYear(req.query.year);
+  } catch (error) {
+    return res.status(400).json({ ok: false, message: error.message });
+  }
+
+  const today = berlinDateOnly(new Date());
+  const yearStart = `${year}-01-01`;
+  const nextYearStart = `${year + 1}-01-01`;
+  try {
+    const [plans, revenue] = await Promise.all([
+      pool.query(`SELECT branch.name AS filiale, to_char(plan.month_start, 'YYYY-MM-DD') AS month_start,
+          plan.plan_cents
+        FROM controlling.alex4_hore_monthly_plans plan
+        JOIN public.filialen branch ON branch.id=plan.branch_id
+        WHERE plan.month_start >= $1::date AND plan.month_start < $2::date
+          AND branch.name=ANY($3::text[])`, [yearStart, nextYearStart, FILIALEN]),
+      pool.query(`SELECT filiale, to_char(business_date, 'YYYY-MM-DD') AS business_date, qlik_cents, branch_cents, has_app_closing
+        FROM controlling.alex_hore_daily_reconciliation
+        WHERE business_date >= $1::date AND business_date < $2::date AND business_date <= $3::date
+        ORDER BY business_date, filiale`, [`${year - 1}-01-01`, nextYearStart, today]),
+    ]);
+    return res.json(buildHoreYear({ year, today, branches: FILIALEN, plans: plans.rows, dailyRevenue: revenue.rows }));
+  } catch (error) {
+    console.error('[ALEX4_HORE_READ_ERROR]', error);
+    return res.status(500).json({ ok: false, message: 'HoRe-Jahresdaten konnten nicht geladen werden.' });
+  }
+});
+
+router.put('/alex4/hore/plan', verifyToken(), async (req, res) => {
+  if (!hasAccess(req)) return res.status(403).json({ ok: false, message: 'Zugriff verweigert.' });
+  const { filiale, planCents } = req.body || {};
+  let monthStart;
+  try {
+    monthStart = buildDateString(parseYear(req.body?.year), parseMonth(req.body?.month, 'Monat'), 1);
+  } catch (error) {
+    return res.status(400).json({ ok: false, message: error.message });
+  }
+  if (!FILIALEN.includes(filiale) ||
+      (planCents !== null && (!Number.isSafeInteger(planCents) || planCents < 0 || planCents > 99999999999))) {
+    return res.status(400).json({ ok: false, message: 'Markt oder Planbetrag ist ungültig.' });
+  }
+
+  try {
+    const result = await pool.query(`INSERT INTO controlling.alex4_hore_monthly_plans
+        (branch_id, month_start, plan_cents, updated_by_user_id)
+      SELECT id, $2::date, $3::bigint, $4 FROM public.filialen WHERE name=$1
+      ON CONFLICT (month_start, branch_id) DO UPDATE SET
+        plan_cents=EXCLUDED.plan_cents, updated_by_user_id=EXCLUDED.updated_by_user_id, updated_at=now()
+      RETURNING branch_id`, [filiale, monthStart, planCents, req.user.id]);
+    if (!result.rows.length) {
+      return res.status(404).json({ ok: false, message: 'Markt wurde nicht gefunden.' });
+    }
+    return res.json({ ok: true, planCents });
+  } catch (error) {
+    console.error('[ALEX4_HORE_SAVE_ERROR]', error);
+    return res.status(500).json({ ok: false, message: 'Planbetrag konnte nicht gespeichert werden.' });
   }
 });
 
