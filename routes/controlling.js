@@ -1,4 +1,5 @@
 const express = require('express');
+const { BRANCH_ORDER: FILIALEN, branchOrderSql } = require('../lib/branchOrder');
 const pool = require('../db');
 const verifyToken = require('../middleware/verifyToken');
 const { streamAlexModule2Changes } = require('../lib/alexModule2LiveSync');
@@ -23,7 +24,6 @@ const router = express.Router();
 
 const ALLOWED_ROLES = new Set(['Admin', 'Supervisor', 'Geschäftsführer']);
 const EC_CASH_PAYMENT_TYPES = ['EC_CASH', 'KREDITKARTE'];
-const FILIALEN = ['Telgte', 'Ahaus', 'Vreden', 'Münster'];
 
 router.get('/sync/events', verifyToken(), async (req, res) => {
   if (!hasAccess(req)) return res.status(403).json({ ok: false, message: 'Zugriff verweigert.' });
@@ -984,7 +984,7 @@ router.get('/v2/overview', verifyToken(), async (req, res) => {
                AND positive_day.datum=pd.datum
                AND positive_day.qlik_amount_cents>0
            )
-         ORDER BY pd.datum DESC, pt.sortierung, pd.filiale`,
+         ORDER BY pd.datum DESC, pt.sortierung, ${branchOrderSql('pd.filiale')}`,
         [jahr, monat, EC_CASH_PAYMENT_TYPES]
       ),
       client.query(
@@ -1906,7 +1906,7 @@ router.get('/v2/transfers/:id/candidates', verifyToken(), async (req, res) => {
          JOIN controlling.payment_transfer_matches confirmed ON confirmed.id=used.match_id
          WHERE used.payment_day_id=pd.id AND confirmed.status='bestaetigt' AND confirmed.transfer_id<>t.id
        )
-       ORDER BY pd.datum,pd.filiale`,
+       ORDER BY pd.datum, ${branchOrderSql('pd.filiale')}`,
       [req.params.id]
     );
     return res.json({ ok: true, candidates: result.rows.map((row) => ({

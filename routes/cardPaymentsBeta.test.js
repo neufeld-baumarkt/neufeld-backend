@@ -88,10 +88,11 @@ test('direct HTTP access requires one of three stable session IDs and returns st
     assert.match(res.headers.get('cache-control'), /no-store/);
     const body = await res.json();
     assert.equal(body.week, 53);
-    assert.deepEqual(body.branches.map(b => b.branch), ['Ahaus', 'Telgte', 'Vreden', 'Münster']);
-    assert.equal(body.branches[0].rows[0].statuses[0], 'matched');
-    assert.equal(body.branches[0].rows[0].statuses[4], 'import_pending');
-    assert.equal(body.branches[0].rows[0].statuses[5], 'future');
+    assert.deepEqual(body.branches.map(b => b.branch), ['Telgte', 'Ahaus', 'Vreden', 'Münster']);
+    const [ec] = body.branches.find(b => b.branch === 'Ahaus').rows;
+    assert.equal(ec.statuses[0], 'matched');
+    assert.equal(ec.statuses[4], 'import_pending');
+    assert.equal(ec.statuses[5], 'future');
     assert.doesNotMatch(JSON.stringify(body), /amount|actor_user_id/);
   }
   const next = await (await request(101, '?week=2027-01-04')).json();

@@ -1,3 +1,4 @@
+const { branchOrderSql } = require('../lib/branchOrder');
 const express = require('express');
 const { berlinBusinessDate } = require('../lib/businessDatePolicy');
 const { dailyAverageReceiptCents, isSalesDate, nextSalesEntryDate } = require('../lib/dashboardSales');
@@ -37,8 +38,7 @@ function createDashboardManualSalesRouter({ pool, verifyToken }) {
       LEFT JOIN controlling.dashboard_sales_daily_values v ON v.filiale_id = f.id AND v.business_date = $2::date
       LEFT JOIN controlling.dashboard_manual_sales m ON m.filiale_id = f.id AND m.business_date = $2::date
       WHERE ($1::integer IS NULL OR f.id = $1) AND f.aktiv = true
-      ORDER BY CASE f.name WHEN 'Telgte' THEN 1 WHEN 'Ahaus' THEN 2
-        WHEN 'Vreden' THEN 3 WHEN 'Münster' THEN 4 ELSE 5 END, f.name, f.id
+      ORDER BY ${branchOrderSql('f.name')}, f.id
     `, [branchId, businessDate]);
     return rows;
   }

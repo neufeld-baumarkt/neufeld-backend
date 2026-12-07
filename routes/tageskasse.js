@@ -1,3 +1,4 @@
+const { branchOrderSql } = require('../lib/branchOrder');
 const { depositSafeOpened: storedDepositSafeOpened, pendingSafeBagControl, pendingSafeBagDays, safeBagReleaseJoin, receiptExpectedCents } = require('../lib/safeBagChecks');
 const { blindDepositDays, banknoteTotal, bankReleaseDetails, independentRecountDetails, mayOverrideBankControl } = require('../lib/cashControlPolicy');
 const { issueCoinCountWindow, verifyCoinCountWindow, loadCoinPickupBalance } = require('../lib/coinPickupBalance');
@@ -439,7 +440,7 @@ router.get('/branches', async (req, res) => {
     const assigned = String(req.user?.filiale || '').trim();
     if (isCentralRole(req.user?.role) && assigned.toLowerCase() === 'alle') {
       const result = await pool.query(`SELECT id,name FROM public.filialen
-        WHERE aktiv=true AND LOWER(name)<>'alle' ORDER BY name`);
+        WHERE aktiv=true AND LOWER(name)<>'alle' ORDER BY ${branchOrderSql('name')}`);
       return res.json({ branches: result.rows.map((row) => ({ id: Number(row.id), name: row.name })) });
     }
     const branch = await resolveBranch(pool, req);
@@ -1653,14 +1654,14 @@ router.get('/safe-differences', async (req, res) => {
       FROM core.cash_safe_counts c ${safeDifferenceJoin}
       LEFT JOIN core.cash_safe_difference_resolutions r ON r.safe_count_id=c.id
       WHERE ($1::integer IS NULL OR c.branch_id=$1) AND r.safe_count_id IS NULL AND ${safeDifferenceCondition}
-      ORDER BY c.business_date DESC,f.name,c.completed_at DESC`, [branchId]);
+      ORDER BY c.business_date DESC, ${branchOrderSql('f.name')}, c.completed_at DESC`, [branchId]);
     return res.json({ canResolve, differences:rows });
   } catch (error) { return safeDifferenceError(res,error); }
 });
 
 router.post('/safe-differences/:id/resolve', async (req, res) => {
   if (!mayResolveSafeDifference(req.user)) return res.sendStatus(403);
-  if (!validCashDayId(req.params.id)) return res.status(400).json({ message:'Ungültige Tresorzählung.' });
+  if (!validCashDayId(req.params.id)) return res.status(400).json({ message:'Ungï¿½ltige Tresorzï¿½hlung.' });
   try {
     const { rows:[count] } = await pool.query(`SELECT c.* FROM core.cash_safe_counts c
       ${safeDifferenceJoin} WHERE c.id=$1 AND ${safeDifferenceCondition}`, [req.params.id]);
@@ -1670,7 +1671,7 @@ router.post('/safe-differences/:id/resolve', async (req, res) => {
       (safe_count_id,actor_user_id,actor_name,actual_cents,target_cents,reason)
       VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING RETURNING resolved_at`,
     [count.id,req.user.id,req.user.name,actual,target,reason]);
-    if (!saved.rowCount) return res.status(409).json({ message:'Diese Tresordifferenz wurde bereits geklärt.' });
+    if (!saved.rowCount) return res.status(409).json({ message:'Diese Tresordifferenz wurde bereits geklï¿½rt.' });
     notifySafeDifferences(count.branch_id);
     return res.json({ resolvedAt:saved.rows[0].resolved_at });
   } catch (error) { return safeDifferenceError(res,error); }

@@ -1,4 +1,5 @@
 const express = require('express');
+const { branchOrderSql } = require('../lib/branchOrder');
 const bcrypt = require('bcrypt');
 
 const pool = require('../db');
@@ -114,8 +115,8 @@ router.get('/', verifyToken(), async (req, res) => {
           p.is_active,p.must_change_pin,p.last_used_at,p.created_at,p.updated_at
         FROM core.filiale_pins p
         LEFT JOIN public.filialen f ON f.id=p.filiale_id
-        ORDER BY COALESCE(f.name,'Alle'),p.last_name NULLS LAST,p.first_name NULLS LAST,p.display_name`),
-      pool.query('SELECT id,name FROM public.filialen WHERE aktiv=true ORDER BY name'),
+        ORDER BY (f.name IS NOT NULL), ${branchOrderSql('f.name')},p.last_name NULLS LAST,p.first_name NULLS LAST,p.display_name`),
+      pool.query(`SELECT id,name FROM public.filialen WHERE aktiv=true ORDER BY ${branchOrderSql('name')}`),
     ]);
     return res.json({
       employees: employees.rows.map(publicEmployee),

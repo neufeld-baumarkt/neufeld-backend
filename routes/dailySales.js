@@ -1,3 +1,4 @@
+const { branchOrderSql } = require('../lib/branchOrder');
 const { comparisonDates, dailyAverageReceiptCents, isSalesDate, previousSalesDate, salesDays, salesPeriodRange, salesPeriodReport } = require('../lib/dashboardSales');
 const { closedSalesHoliday } = require('../lib/nrwSalesHolidays');
 const { canEnterDashboardSales, createDashboardManualSalesRouter } = require('./dashboardManualSales');
@@ -17,8 +18,7 @@ LEFT JOIN LATERAL (
   LEFT JOIN controlling.dashboard_sales_daily_values v ON v.filiale_id = f.id AND v.business_date = s.business_date
   WHERE f.aktiv = true OR v.filiale_id IS NOT NULL
 ) b ON true
-ORDER BY CASE b.branch WHEN 'Telgte' THEN 1 WHEN 'Ahaus' THEN 2
-  WHEN 'Vreden' THEN 3 WHEN 'Münster' THEN 4 ELSE 5 END, b.branch, b.branch_id
+ORDER BY ${branchOrderSql('b.branch')}, b.branch_id
 `;
 
 const salesRangeSql = `
