@@ -38,17 +38,18 @@ function createVerifyToken(options = {}) {
           throw new Error('Invalid token claims');
         }
         const pool = options.pool || require('../db');
-        const result = await pool.query(
+        const loadCurrent = async (queryable, lock = '') => (await queryable.query(
           `SELECT u.id,u.name,u.role,u.filiale,u.email,u.force_password_change,u.active,u.token_version,
              c.mode AS runtime_mode,c.session_epoch
            FROM public.users u CROSS JOIN core.app_runtime_control c
-           WHERE u.id=$1 AND c.control_key='global' LIMIT 1`, [id]
-        );
-        const current = result.rows[0];
-        if (!current || current.active !== true
+           WHERE u.id=$1 AND c.control_key='global' LIMIT 1 ${lock}`, [id]
+        )).rows[0];
+        const current = await loadCurrent(pool);
+        const isInvalid = (current) => !current || current.active !== true
             || (isVersioned && Number(current.token_version) !== tokenVersion)
             || (legacy && Number(current.token_version) !== 0)
-            || Number(current.session_epoch ?? 0) !== Number(sessionEpoch ?? 0)) {
+            || Number(current.session_epoch ?? 0) !== Number(sessionEpoch ?? 0);
+        if (isInvalid(current)) {
           return res.status(401).json({ message: 'Sitzung ungültig. Bitte erneut anmelden.' });
         }
         req.user = {
@@ -69,6 +70,27 @@ function createVerifyToken(options = {}) {
             && !(routeOptions.allowMaintenanceAdmin === true && req.user.role === 'Admin')) {
           return res.status(503).json({ code: 'MAINTENANCE_ACTIVE', message: 'Die Anwendung befindet sich vorübergehend im Wartungsmodus.' });
         }
+        req.revalidateAuth = async (client) => {
+          const current = await loadCurrent(client, 'FOR SHARE OF u, c');
+          const invalidSession = () => Object.assign(new Error('Sitzung abgelaufen oder ungültig. Bitte erneut anmelden.'), { statusCode: 401 });
+          const assertUnexpired = () => {
+            const currentTime = now();
+            if (currentTime >= expiresAtMs || (legacy && currentTime > Number(integration.legacyAcceptUntil))) throw invalidSession();
+          };
+          assertUnexpired();
+          if (isInvalid(current)) {
+            throw invalidSession();
+          }
+          if (current.role !== req.user.role || (current.filiale || null) !== req.user.filiale
+              || (forceMode === FORCE_MODE_ENFORCE && current.force_password_change && !routeOptions.allowForcePasswordChange)) {
+            throw Object.assign(new Error('Die Berechtigung hat sich geändert. Bitte erneut anmelden.'), { statusCode: 403 });
+          }
+          if (current.runtime_mode === 'maintenance'
+              && !(routeOptions.allowMaintenanceAdmin === true && current.role === 'Admin')) {
+            throw Object.assign(new Error('Die Anwendung befindet sich vorübergehend im Wartungsmodus.'), { statusCode: 503 });
+          }
+          return assertUnexpired;
+        };
         return next();
       } catch (error) {
         if (error.name === 'TokenExpiredError') {

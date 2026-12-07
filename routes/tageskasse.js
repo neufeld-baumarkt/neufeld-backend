@@ -22,9 +22,12 @@ const { validateDepositReceipt } = require('../lib/depositReceiptPolicy');
 const { signClosingContext, verifyClosingContext } = require('../lib/cashClosingContextProof');
 const { normalizeClosePayload, normalizeDraftKey, normalizeDraftPayload, normalizeWorkflowType } = require('../lib/workflowDraftPolicy');
 const { openingPreview, closingPreview, safePreview, dayClosePreview } = require('../lib/cashWorkflowCalculationPolicy');
-const { deleteBusinessDayDrafts, lockDraftBusinessDay } = require('../lib/dayCloseDraft');
+const { completeBusinessDayDrafts, lockDraftBusinessDay } = require('../lib/dayCloseDraft');
 const { safeCheckChanges, notifySafeCheckChanged } = require('../lib/safeCheckChanges');
-const { matchesCompletedFinalization, missingSafeChecks, normalizeCloseException } = require('../lib/dayCloseFinalizePolicy');
+const {
+  assertDayCloseRevision, dayCloseChanged, dayCloseRevision, lockDayCloseInputs, matchesCompletedFinalization,
+  missingSafeChecks, normalizeCloseException, verifyDayCloseDraft,
+} = require('../lib/dayCloseFinalizePolicy');
 const { saveWorkflowDraftRevision } = require('../lib/workflowDraftPersistence');
 
 const router = express.Router();
@@ -202,6 +205,7 @@ router.put('/workflow-drafts/:workflowType/:draftKey', async (req,res)=>{
     const branch=await resolveBranch(client,req); const businessDate=resolveCashBusinessDate(req);
     const workflowType=normalizeWorkflowType(req.params.workflowType); const draftKey=normalizeDraftKey(req.params.draftKey); const payload=normalizeDraftPayload(req.body);
     if(req.runtimeControl?.mode==='draining'&&payload.expectedRevision===0) throw Object.assign(new Error('Wartung wird vorbereitet. Es kann kein neuer Kassenprozess begonnen werden.'),{statusCode:503});
+    await lockDayCloseInputs(client, branch.id);
     const dayStatus=await lockDraftBusinessDay(client,{branchId:branch.id,businessDate});
     if(dayStatus==='finalized') throw Object.assign(new Error('Dieser Geschäftstag ist bereits verbindlich abgeschlossen.'),{statusCode:409});
     const saved=await saveWorkflowDraftRevision(client,{branchId:branch.id,businessDate,workflowType,draftKey,stage:payload.stage,serializedState:payload.serialized,userId:req.user.id,expectedRevision:payload.expectedRevision});
@@ -373,12 +377,13 @@ async function loadBusinessDayCloseContext(client, branch, businessDay) {
       FROM core.cash_safe_counts c
       JOIN core.filiale_pins counter ON counter.id=c.counter_pin_id
       JOIN core.filiale_pins recorder ON recorder.id=c.recorder_pin_id
-      WHERE c.branch_id=$1 AND c.business_date=$2 AND c.count_type='closing'
+      WHERE c.branch_id=$1 AND c.business_date=$2 AND c.count_type='closing' AND c.status='completed'
       ORDER BY c.completed_at DESC,c.id DESC LIMIT 1`, [branch.id,date]),
-    client.query(`SELECT c.count_type,c.completed_at,
+    client.query(`SELECT c.id,c.count_type,c.completed_at,c.difference_cents,r.resolved_at,
       (COALESCE(c.difference_cents<>0,false) AND c.eurocontrol_total_cents IS NOT NULL AND r.safe_count_id IS NULL) AS unresolved_difference
       FROM core.cash_safe_counts c LEFT JOIN core.cash_safe_difference_resolutions r ON r.safe_count_id=c.id
-      WHERE c.branch_id=$1 AND c.business_date=$2 AND c.status='completed' AND c.count_type IN ('morning','handover')`, [branch.id,date]),
+      WHERE c.branch_id=$1 AND c.business_date=$2 AND c.status='completed' AND c.count_type IN ('morning','handover')
+      ORDER BY c.completed_at DESC,c.id DESC`, [branch.id,date]),
   ]);
   const baseSafe = baseSafeResult.rows[0] || null;
   const [closingResult, openingResult, looseResult, lastCashResult] = await Promise.all([
@@ -421,6 +426,7 @@ async function loadBusinessDayCloseContext(client, branch, businessDay) {
   const finalSafeCount = finalSafeRow ? safeCountJson(finalSafeRow) : null;
   return {
     branch:branch.name, businessDate:date, businessDayStatus:businessDay.status,
+    dayRevision: dayCloseRevision([branch.id, date, settings, baseSafe, safeChecksResult.rows, closings, openings, totals, latestCashAt]),
     closings, openings,
     missingSafeChecks:missingSafeChecks(safeChecksResult.rows),
     openSafeDifference:safeChecksResult.rows.some(row => row.unresolved_difference),
@@ -605,7 +611,6 @@ router.post('/safe-counts', async (req, res) => {
     await client.query('BEGIN');
     const branch = await resolveBranch(client, req);
     const businessDate = resolveCashBusinessDate(req);
-    await ensureBusinessDayOpen(client, branch.id, businessDate);
     let countType;
     try {
       countType = validateSafeCountType(req.body?.countType);
@@ -615,8 +620,14 @@ router.post('/safe-counts', async (req, res) => {
     if (countType === 'closing' && req.body?.dayCloseWorkflow !== true) {
       throw Object.assign(new Error('Die Abendzählung ist ausschließlich in der Tagesabrechnung möglich.'), { statusCode:400 });
     }
-    await client.query('SELECT pg_advisory_xact_lock($1,$2)', [branch.id,424242]);
-    await ensureBusinessDayOpen(client, branch.id, businessDate);
+    await lockDayCloseInputs(client, branch.id);
+    const day = await ensureBusinessDayOpen(client, branch.id, businessDate);
+    if (countType === 'closing') {
+      await req.revalidateAuth(client);
+      const snapshot = await loadBusinessDayCloseContext(client, branch, day);
+      assertDayCloseRevision(snapshot, req.body?.dayRevision);
+      if (String(snapshot.finalSafeCount?.id ?? '') !== String(req.body?.previousSafeCountId ?? '')) throw dayCloseChanged();
+    }
     const counterToken = countType === 'handover' ? req.body?.handoverFromProofToken : req.body?.counterProofToken;
     const recorderToken = countType === 'handover' ? req.body?.handoverToProofToken : req.body?.recorderProofToken;
     const counterPinId = verifyPinProof(counterToken, branch.id);
@@ -706,21 +717,29 @@ router.post('/safe-counts', async (req, res) => {
     await client.query('ROLLBACK').catch(()=>{});
     console.error('POST /api/tageskasse/safe-counts Fehler:', error);
     const duplicate = error.code === '23505' && String(error.constraint || '').includes('cash_safe_counts_slot');
-    return res.status(duplicate ? 409 : (error.statusCode || 500)).json({ message:duplicate ? 'Diese Tresorzählung wurde für heute bereits abgeschlossen.' : (error.statusCode ? error.message : 'Die Tresorzählung konnte nicht gespeichert werden.') });
+    return res.status(duplicate ? 409 : (error.statusCode || 500)).json({
+      message:duplicate ? 'Diese Tresorzählung wurde für heute bereits abgeschlossen.' : (error.statusCode ? error.message : 'Die Tresorzählung konnte nicht gespeichert werden.'),
+      ...(error.code === 'DAY_CLOSE_CHANGED' && { code: error.code }),
+    });
   } finally { client.release(); }
 });
 
 router.get('/day-close/context', async (req, res) => {
+  const client = await pool.connect();
   try {
-    const branch = await resolveBranch(pool, req);
+    await client.query('BEGIN');
+    const branch = await resolveBranch(client, req);
     const businessDate = resolveCashBusinessDate(req);
-    const businessDay = await ensureBusinessDayOpen(pool, branch.id, businessDate);
-    const context = await loadBusinessDayCloseContext(pool, branch, businessDay);
+    await lockDayCloseInputs(client, branch.id);
+    const businessDay = await ensureBusinessDayOpen(client, branch.id, businessDate);
+    const context = await loadBusinessDayCloseContext(client, branch, businessDay);
+    await client.query('COMMIT');
     return res.json({ context });
   } catch (error) {
+    await client.query('ROLLBACK').catch(()=>{});
     console.error('GET /api/tageskasse/day-close/context Fehler:', error);
     return res.status(error.statusCode || 500).json({ message:error.statusCode ? error.message : 'Der Tagesabschluss konnte nicht vorbereitet werden.' });
-  }
+  } finally { client.release(); }
 });
 
 router.post('/day-close/finalize', async (req, res) => {
@@ -729,18 +748,22 @@ router.post('/day-close/finalize', async (req, res) => {
     await client.query('BEGIN');
     const branch = await resolveBranch(client, req);
     const businessDate = resolveCashBusinessDate(req);
+    // All participating writers take the branch lock before any row locks.
+    await lockDayCloseInputs(client, branch.id);
     const businessDay = await ensureBusinessDay(client, branch.id, businessDate);
-    await client.query('SELECT pg_advisory_xact_lock($1,$2)', [branch.id,424242]);
     const lockedDay = await client.query('SELECT * FROM core.cash_business_days WHERE id=$1 FOR UPDATE', [businessDay.id]);
+    const assertUnexpired = await req.revalidateAuth(client);
     if (lockedDay.rows[0].status !== 'open') {
       const existingReport = lockedDay.rows[0].final_report;
       if (!matchesCompletedFinalization(existingReport, req.body || {})) {
         throw Object.assign(new Error('Dieser Geschäftstag wurde bereits verbindlich abgeschlossen.'), { statusCode:409 });
       }
+      assertUnexpired();
       await client.query('COMMIT');
       return res.json({ report:existingReport, alreadyFinalized:true });
     }
     const context = await loadBusinessDayCloseContext(client, branch, lockedDay.rows[0]);
+    assertDayCloseRevision(context, req.body?.dayRevision);
     try { validateBusinessDayFinalization(req.body || {}, context); }
     catch (validationError) { throw Object.assign(validationError, { statusCode:400 }); }
     let metadata;
@@ -752,6 +775,10 @@ router.post('/day-close/finalize', async (req, res) => {
     if (metadata.workflowVersion !== 'v2') {
       throw Object.assign(new Error('Der Tagesabschluss benötigt zwei persönliche PIN-Freigaben.'), { statusCode:409 });
     }
+    await verifyDayCloseDraft(client, {
+      branchId: branch.id, businessDate, userId: req.user.id, revision: req.body?.draftRevision,
+      context, metrics: metadata.dailyMetrics,
+    });
     let approvals = [];
     if (metadata.workflowVersion === 'v2') {
       const approvalPinIds = metadata.approvalProofTokens.map((token) => verifyPinProof(token, branch.id));
@@ -769,10 +796,11 @@ router.post('/day-close/finalize', async (req, res) => {
     const finalizedAt = new Date().toISOString();
     const eurocontrolCashTotalCents = metadata.dailyMetrics?.eurocontrolBankCents ?? req.body.eurocontrolCashTotalCents;
     const babReport = buildBabReport(context.totals, eurocontrolCashTotalCents);
-    const depositSafeOpened = req.body?.depositSafeOpened === true
-      && req.body?.bankPayoutConfirmed === true
-      && req.body?.physicalBanknoteCounts != null
-      && banknoteTotal(req.body.physicalBanknoteCounts) === babReport.bookedCents;
+    const depositSafeOpened = req.body?.depositSafeOpened === true;
+    if (depositSafeOpened && (req.body?.physicalBanknoteCounts == null
+      || banknoteTotal(req.body.physicalBanknoteCounts) !== babReport.bookedCents)) {
+      throw problem('Die eingegebene Stückelung stimmt nicht mit dem gebuchten BaB überein.', 409);
+    }
     const report = {
       branch:branch.name, businessDate:context.businessDate, finalizedAt,
       depositSafeOpened,
@@ -796,10 +824,12 @@ router.post('/day-close/finalize', async (req, res) => {
       WHERE id=$4 AND status='open'
       RETURNING id,business_date,status,finalized_at,final_report`, [finalizedAt,req.user.id,JSON.stringify(report),businessDay.id,closeException]);
     if (!result.rows[0]) throw Object.assign(new Error('Der Geschäftstag wurde zwischenzeitlich bereits abgeschlossen.'), { statusCode:409 });
-    await deleteBusinessDayDrafts(client, {
+    await completeBusinessDayDrafts(client, {
       branchId:branch.id,
       businessDate,
+      userId:req.user.id,
     });
+    assertUnexpired();
     await client.query('COMMIT');
     safeCheckChanges.emit(branch.id);
     notifySafeDifferences(branch.id);
@@ -807,7 +837,10 @@ router.post('/day-close/finalize', async (req, res) => {
   } catch (error) {
     await client.query('ROLLBACK').catch(()=>{});
     console.error('POST /api/tageskasse/day-close/finalize Fehler:', error);
-    return res.status(error.statusCode || 500).json({ message:error.statusCode ? error.message : 'Der Geschäftstag konnte nicht abgeschlossen werden.' });
+    return res.status(error.statusCode || 500).json({
+      message:error.statusCode ? error.message : 'Der Geschäftstag konnte nicht abgeschlossen werden.',
+      ...(error.code === 'DAY_CLOSE_CHANGED' && { code: error.code }),
+    });
   } finally { client.release(); }
 });
 
@@ -1159,6 +1192,7 @@ router.post('/opening-counts', async (req, res) => {
     await client.query('BEGIN');
     const branch = await resolveBranch(client, req);
     const businessDate = resolveCashBusinessDate(req);
+    await lockDayCloseInputs(client, branch.id);
     await ensureBusinessDayOpen(client, branch.id, businessDate);
     const drawerNumber = Number(req.body?.drawerNumber);
     if (![1, 2].includes(drawerNumber)) throw Object.assign(new Error('Bitte Lade 1 oder Lade 2 auswählen.'), { statusCode: 400 });
@@ -1289,8 +1323,8 @@ router.post('/closings', async (req, res) => {
     await client.query('BEGIN');
     const branch = await resolveBranch(client, req);
     const businessDate = resolveCashBusinessDate(req);
+    await lockDayCloseInputs(client, branch.id);
     await ensureBusinessDayOpen(client, branch.id, businessDate);
-    await client.query('SELECT pg_advisory_xact_lock($1,$2)', [branch.id,424242]);
     await client.query('SELECT pg_advisory_xact_lock($1,$2)', [branch.id,0]);
     const responsibleEmployeePinId = Number(req.body?.responsibleEmployeeId);
     if (!Number.isInteger(responsibleEmployeePinId) || responsibleEmployeePinId <= 0) throw Object.assign(new Error('Bitte wähle den verantwortlichen Kassierer aus.'), { statusCode:400 });
@@ -1384,6 +1418,7 @@ router.post('/closings/:id/corrections', async (req, res) => {
     await client.query('BEGIN');
     if (!canCorrectCashClosing(req.user?.role)) throw Object.assign(new Error('Nur Filialleitung und freigegebene Führungsrollen dürfen Korrekturen anlegen.'), { statusCode:403 });
     const branch = await resolveBranch(client, req);
+    await lockDayCloseInputs(client, branch.id);
     const sourceId = Number(req.params.id);
     if (!Number.isInteger(sourceId) || sourceId <= 0) throw Object.assign(new Error('Die zu korrigierende Abrechnung ist ungültig.'), { statusCode:400 });
     const closedByPinId = verifyPinProof(req.body?.proofToken, branch.id);
@@ -1662,19 +1697,26 @@ router.get('/safe-differences', async (req, res) => {
 router.post('/safe-differences/:id/resolve', async (req, res) => {
   if (!mayResolveSafeDifference(req.user)) return res.sendStatus(403);
   if (!validCashDayId(req.params.id)) return res.status(400).json({ message:'Ung�ltige Tresorz�hlung.' });
+  const client = await pool.connect();
   try {
-    const { rows:[count] } = await pool.query(`SELECT c.* FROM core.cash_safe_counts c
+    await client.query('BEGIN');
+    const { rows: [scope] } = await client.query('SELECT branch_id FROM core.cash_safe_counts WHERE id=$1', [req.params.id]);
+    if (!scope) throw problem('Die Tresordifferenz wurde nicht gefunden.', 404);
+    await lockDayCloseInputs(client, scope.branch_id);
+    const { rows:[count] } = await client.query(`SELECT c.* FROM core.cash_safe_counts c
       ${safeDifferenceJoin} WHERE c.id=$1 AND ${safeDifferenceCondition}`, [req.params.id]);
-    if (!count) return res.status(404).json({ message:'Die Tresordifferenz wurde nicht gefunden.' });
+    if (!count) throw problem('Die Tresordifferenz wurde nicht gefunden.', 404);
     const { actual, target, reason } = resolutionValues(count, req.body || {});
-    const saved = await pool.query(`INSERT INTO core.cash_safe_difference_resolutions
+    const saved = await client.query(`INSERT INTO core.cash_safe_difference_resolutions
       (safe_count_id,actor_user_id,actor_name,actual_cents,target_cents,reason)
       VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING RETURNING resolved_at`,
     [count.id,req.user.id,req.user.name,actual,target,reason]);
-    if (!saved.rowCount) return res.status(409).json({ message:'Diese Tresordifferenz wurde bereits gekl�rt.' });
+    if (!saved.rowCount) throw problem('Diese Tresordifferenz wurde bereits geklärt.', 409);
+    await client.query('COMMIT');
     notifySafeDifferences(count.branch_id);
     return res.json({ resolvedAt:saved.rows[0].resolved_at });
-  } catch (error) { return safeDifferenceError(res,error); }
+  } catch (error) { await client.query('ROLLBACK').catch(()=>{}); return safeDifferenceError(res,error); }
+  finally { client.release(); }
 });
 
 router.get('/bank-releases', async (req, res) => {
