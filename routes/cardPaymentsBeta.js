@@ -1,7 +1,7 @@
 const { berlinDate, sellingWeek } = require('../lib/sellingWeek');
+const { BRANCH_ORDER: branches } = require('../lib/branchOrder');
 const { streamAlexModule2Changes } = require('../lib/alexModule2LiveSync');
 
-const branches = ['Ahaus', 'Telgte', 'Vreden', 'Münster'];
 const types = ['EC_CASH', 'KREDITKARTE'];
 
 const statusQuery = `

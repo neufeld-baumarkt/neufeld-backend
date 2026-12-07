@@ -1,6 +1,7 @@
 'use strict';
 
 const express = require('express');
+const { branchOrderSql } = require('../lib/branchOrder');
 const router = express.Router();
 const verifyToken = require('../middleware/verifyToken');
 const db = require('../db');
@@ -383,7 +384,7 @@ router.get('/filialprofil', verifyToken(), async (req, res) => {
        FROM "order".order_supplier_branch_profiles p
        JOIN "order".order_suppliers s ON s.id=p.supplier_id
        WHERE lower(s.code)=lower($1) AND s.aktiv=true AND p.aktiv=true ${scopeSql}
-       ORDER BY p.filiale`,
+       ORDER BY ${branchOrderSql('p.filiale')}`,
       params
     );
     return res.json({ status: 'ok', count: result.rows.length, items: result.rows });

@@ -1,3 +1,4 @@
+const { branchOrderSql } = require('../lib/branchOrder');
 // routes/cashflow.js – Cashflow Endpoints
 // Zweck:
 // - Jahresübersicht für Cashflow-Dashboard bereitstellen
@@ -1562,7 +1563,7 @@ router.get('/bab-tagesberichte', verifyToken(), requireCashflowAccess, async (re
         AND EXTRACT(ISOYEAR FROM day.business_date)=$1
         ${weekFilter}
         AND day.final_report ? 'babReport'
-      ORDER BY day.business_date DESC,branch.name`, params);
+      ORDER BY day.business_date DESC, ${branchOrderSql('branch.name')}`, params);
     return res.json({
       jahr,
       bisKw,

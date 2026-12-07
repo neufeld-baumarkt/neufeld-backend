@@ -1,4 +1,5 @@
 const { depositBetaConfig, depositCycle, depositWeek, depositScope, depositStatuses } = require('../lib/depositBeta');
+const { branchOrderSql } = require('../lib/branchOrder');
 const { berlinDate, sellingWeek } = require('../lib/sellingWeek');
 
 const controllingStatusQuery = `
@@ -23,7 +24,7 @@ const controllingStatusQuery = `
     WHERE other_link.receipt_id = r.id
   ) receipt_links ON TRUE
   WHERE f.aktiv = true AND ($1::text IS NULL OR LOWER(f.name) = LOWER($1))
-  ORDER BY f.name, d.business_date, c.id
+  ORDER BY ${branchOrderSql('f.name')}, d.business_date, c.id
 `;
 
 // 3.0's cash archive verifies a finalized business day against its linked receipt.
@@ -47,7 +48,7 @@ const coreStatusQuery = `
     WHERE other_link.receipt_id = r.id
   ) receipt_links ON TRUE
   WHERE f.aktiv = true AND ($1::text IS NULL OR LOWER(f.name) = LOWER($1))
-  ORDER BY f.name, d.business_date, d.id
+  ORDER BY ${branchOrderSql('f.name')}, d.business_date, d.id
 `;
 
 function createDepositBetaHandler({ pool, config, now = () => new Date() }) {

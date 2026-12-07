@@ -1,5 +1,6 @@
 // routes/stammdaten.js – ALLE ROUTEN WIEDER X GESCHÜTZT!
 const express = require('express');
+const { branchOrderSql } = require('../lib/branchOrder');
 const router = express.Router();
 const pool = require('../db');
 const verifyToken = require('../middleware/verifyToken');
@@ -24,7 +25,7 @@ function requireStammdatenAdmin(req, res) {
 // Filialen – nur aktive Namen als Strings
 router.get('/filialen', async (req, res) => {
   try {
-    const result = await pool.query('SELECT name FROM filialen WHERE aktiv = true ORDER BY name ASC');
+    const result = await pool.query(`SELECT name FROM filialen WHERE aktiv = true ORDER BY ${branchOrderSql('name')}`);
     const data = result.rows.map(row => row.name);
     console.log(`📋 /api/filialen – ${req.user.name} (${req.user.role}): ${data.length} aktive Filialen`);
     res.json(data);
