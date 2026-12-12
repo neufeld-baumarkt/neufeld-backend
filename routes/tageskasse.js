@@ -804,13 +804,20 @@ router.post('/day-close/finalize', async (req, res) => {
     const eurocontrolCashTotalCents = metadata.dailyMetrics?.eurocontrolBankCents ?? req.body.eurocontrolCashTotalCents;
     const babReport = buildBabReport(context.totals, eurocontrolCashTotalCents);
     const depositSafeOpened = req.body?.depositSafeOpened === true;
-    if (depositSafeOpened && (req.body?.physicalBanknoteCounts == null
+    let safeBagControl;
+    if (req.body?.safeBagBanknoteCounts !== undefined) {
+      if (!depositSafeOpened) throw problem('Eine bestätigte SafeBag-Kontrolle setzt den Zugriff auf den SafeBag voraus.', 409);
+      safeBagControl = bankReleaseDetails({ access:false, bookedCents:babReport.bookedCents }, {
+        banknoteCounts:req.body.safeBagBanknoteCounts,
+      }, req.user);
+    } else if (depositSafeOpened && (req.body?.physicalBanknoteCounts == null
       || banknoteTotal(req.body.physicalBanknoteCounts) !== babReport.bookedCents)) {
       throw problem('Die eingegebene Stückelung stimmt nicht mit dem gebuchten BaB überein.', 409);
     }
     const report = {
       branch:branch.name, businessDate:context.businessDate, finalizedAt,
       depositSafeOpened,
+      safeBagControl,
       workflowVersion:metadata.workflowVersion,
       dailyMetrics:metadata.dailyMetrics,
       babReconciliation:null,
