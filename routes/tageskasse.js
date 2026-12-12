@@ -29,6 +29,7 @@ const {
   missingSafeChecks, normalizeCloseException, verifyDayCloseDraft,
 } = require('../lib/dayCloseFinalizePolicy');
 const { saveWorkflowDraftRevision } = require('../lib/workflowDraftPersistence');
+const { dayCloseRollout } = require('../lib/dayCloseRollout');
 
 const router = express.Router();
 // A complete physical recount can legitimately take longer than ten minutes.
@@ -722,6 +723,12 @@ router.post('/safe-counts', async (req, res) => {
       ...(error.code === 'DAY_CLOSE_CHANGED' && { code: error.code }),
     });
   } finally { client.release(); }
+});
+
+router.get('/day-close/rollout', (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  if (!canUseCashModule(req.user)) return res.sendStatus(403);
+  return res.json(dayCloseRollout(req.user));
 });
 
 router.get('/day-close/context', async (req, res) => {
