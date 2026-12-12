@@ -174,6 +174,35 @@ router.patch('/:id', verifyToken(), async (req, res) => {
   }
 });
 
+router.patch('/:id/status', verifyToken(), async (req, res) => {
+  if (!requireAdmin(req, res)) return;
+  try {
+    const id = positiveEmployeeId(req.params.id);
+    const active = req.body?.is_active;
+    if (typeof active !== 'boolean') {
+      return res.status(400).json({ message: 'Der Mitarbeiterstatus muss aktiv oder deaktiviert sein.' });
+    }
+    const initialHash = active ? await bcrypt.hash(DEFAULT_EMPLOYEE_PIN, 10) : null;
+    // A personal PIN may have been reassigned while this employee was inactive.
+    const result = await pool.query(`UPDATE core.filiale_pins
+      SET is_active=$2,
+          pin_hash=CASE WHEN NOT is_active AND $2 THEN $3 ELSE pin_hash END,
+          must_change_pin=CASE WHEN NOT is_active AND $2 THEN true ELSE must_change_pin END,
+          failed_attempts=CASE WHEN NOT is_active AND $2 THEN 0 ELSE failed_attempts END,
+          locked_until=CASE WHEN NOT is_active AND $2 THEN NULL ELSE locked_until END,
+          last_failed_at=CASE WHEN NOT is_active AND $2 THEN NULL ELSE last_failed_at END,
+          updated_at=CASE WHEN is_active<>$2 THEN NOW() ELSE updated_at END
+      WHERE id=$1 RETURNING is_active`, [id, active, initialHash]);
+    if (!result.rows[0]) throw Object.assign(new Error('Mitarbeiter wurde nicht gefunden.'), { statusCode: 404 });
+    return res.json({
+      is_active: result.rows[0].is_active,
+      message: active ? 'Mitarbeiter ist aktiv.' : 'Mitarbeiter ist deaktiviert. Sein PIN ist gesperrt.',
+    });
+  } catch (error) {
+    return sendError(res, error);
+  }
+});
+
 router.post('/:id/reset-pin', verifyToken(), async (req, res) => {
   if (!requireAdmin(req, res)) return;
   try {
@@ -210,9 +239,13 @@ router.post('/verify', verifyToken(), async (req, res) => {
     if (excludedId && Number(matched.id) === excludedId) {
       throw Object.assign(new Error('Für diese Nachzählung muss eine andere Person ihren PIN eingeben.'), { statusCode: 400 });
     }
+    const updated = await pool.query(`UPDATE core.filiale_pins SET last_used_at=NOW(),updated_at=NOW()
+      WHERE id=$1 AND is_active=true AND must_change_pin=false AND pin_hash=$2
+        AND (locked_until IS NULL OR locked_until<=NOW())
+      RETURNING display_name`, [matched.id, matched.pin_hash]);
+    if (!updated.rows[0]) throw Object.assign(new Error('PIN ungültig.'), { statusCode: 401 });
     verificationAttempts.delete(attempt.key);
-    await pool.query('UPDATE core.filiale_pins SET last_used_at=NOW(),updated_at=NOW() WHERE id=$1', [matched.id]);
-    const employee = { id: Number(matched.id), name: matched.display_name };
+    const employee = { id: Number(matched.id), name: updated.rows[0].display_name };
     return res.json({ employee: { ...employee, proofToken: createEmployeePinProof(employee) } });
   } catch (error) {
     return sendError(res, error);
@@ -275,8 +308,12 @@ router.post('/activate', verifyToken(), async (req, res) => {
     const result = await client.query(`SELECT id,filiale_id,display_name,pin_hash,must_change_pin,is_active
       FROM core.filiale_pins WHERE id=$1 FOR UPDATE`, [id]);
     const employee = result.rows[0];
-    if (!employee || employee.is_active !== true) throw Object.assign(new Error('Mitarbeiter wurde nicht gefunden.'), { statusCode: 404 });
-    if (employee.must_change_pin !== true) throw Object.assign(new Error('Der persönliche PIN wurde bereits eingerichtet.'), { statusCode: 409 });
+    if (!employee || employee.is_active !== true) {
+      throw Object.assign(new Error('Der Mitarbeiter ist für die PIN-Vergabe nicht mehr verfügbar.'), { statusCode: 404, code: 'PIN_SETUP_UNAVAILABLE' });
+    }
+    if (employee.must_change_pin !== true) {
+      throw Object.assign(new Error('Der persönliche PIN wurde bereits eingerichtet.'), { statusCode: 409, code: 'PIN_SETUP_UNAVAILABLE' });
+    }
     if (!(await bcrypt.compare(currentPin, employee.pin_hash))) throw Object.assign(new Error('Der Standard-PIN ist nicht korrekt.'), { statusCode: 401 });
     if (await pinAlreadyUsed(client, id, newPin)) {
       throw Object.assign(new Error('Dieser PIN wird bereits von einem anderen Mitarbeiter verwendet. Bitte einen anderen wählen.'), { statusCode: 409 });
@@ -292,6 +329,9 @@ router.post('/activate', verifyToken(), async (req, res) => {
     });
   } catch (error) {
     try { await client.query('ROLLBACK'); } catch { /* original error wins */ }
+    if (error.code === 'PIN_SETUP_UNAVAILABLE') {
+      return res.status(error.statusCode).json({ code: error.code, message: error.message });
+    }
     return sendError(res, error);
   } finally {
     client.release();
