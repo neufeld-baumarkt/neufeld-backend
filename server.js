@@ -2,12 +2,13 @@
 require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
-const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
 
 const pool = require('./db'); // EIN DB-Pool
 const verifyToken = require('./middleware/verifyToken'); // ✅ korrekt (bei dir: backend\middleware)
 const { createAuthHandlers } = require('./lib/auth');
+const { createDeviceSessions } = require('./lib/deviceSessions');
+const { mountDeviceSessions } = require('./routes/deviceSessions');
 const { createMaintenanceGate } = require('./lib/maintenanceControl');
 const { createMaintenanceRouter } = require('./routes/maintenance');
 const { runCashOpeningMigration } = require('./lib/runCashOpeningMigration');
@@ -29,8 +30,9 @@ const JWT_SECRET = process.env.JWT_SECRET;
 if (!JWT_SECRET) {
   throw new Error('JWT_SECRET is not set in environment variables');
 }
-verifyToken.configureDefault({ pool, jwtSecret: JWT_SECRET });
-const authHandlers = createAuthHandlers({ pool, jwtSecret: JWT_SECRET });
+const deviceSessions = createDeviceSessions(pool);
+verifyToken.configureDefault({ pool, jwtSecret: JWT_SECRET, deviceSessions });
+const authHandlers = createAuthHandlers({ pool, jwtSecret: JWT_SECRET, deviceSessions });
 
 const app = express();
 
@@ -95,80 +97,14 @@ app.use(createMaintenanceGate({ pool }));
 // ✅ Public: Login (ohne Token)
 app.post('/api/login', authHandlers.login);
 app.get('/api/session', verifyToken({ allowForcePasswordChange: true }), authHandlers.session);
+mountDeviceSessions(app, { verifyToken, sessions: deviceSessions, allowAdministration: true });
+app.post('/api/users/me/change-password', verifyToken({ allowForcePasswordChange: true }), authHandlers.changePassword);
 require('./routes/depositBeta').mountDepositBeta(app, { pool, env: { ...process.env, DEPOSIT_BETA_SOURCE: process.env.DEPOSIT_BETA_SOURCE ?? 'core' }, verifyToken });
 require('./routes/cardPaymentsBeta').mountCardPaymentsBeta(app, { pool, env: process.env, verifyToken });
 
 // ──────────────────────────────────────────────────────────────────────────────
 // USERS (PRIVATE) – aus Backup übernommen (robust umgesetzt)
 // ──────────────────────────────────────────────────────────────────────────────
-// Passwort ändern (z. B. Erstlogin bei force_password_change=true)
-app.post('/api/users/me/change-password', verifyToken(), async (req, res) => {
-  const { oldPassword, newPassword } = req.body || {};
-
-  if (!oldPassword || !newPassword) {
-    return res.status(400).json({ message: 'oldPassword und newPassword sind erforderlich' });
-  }
-
-  if (String(newPassword).length < 8) {
-    return res.status(400).json({ message: 'Neues Passwort muss mindestens 8 Zeichen haben' });
-  }
-
-  try {
-    // Aktuellen User laden
-    const userResult = await pool.query('SELECT * FROM users WHERE id = $1', [req.user.id]);
-    if (userResult.rows.length === 0) {
-      return res.status(404).json({ message: 'Benutzer nicht gefunden' });
-    }
-
-    const user = userResult.rows[0];
-
-    // Altes Passwort prüfen
-    const isMatch = await bcrypt.compare(String(oldPassword), user.password);
-    if (!isMatch) {
-      return res.status(401).json({ message: 'Altes Passwort ist falsch' });
-    }
-
-    // Neues Passwort hashen
-    const hashed = await bcrypt.hash(String(newPassword), 10);
-
-    // Versuch 1: inkl. force_password_change (wenn Spalte existiert)
-    try {
-      await pool.query(
-        `
-        UPDATE users
-        SET password = $1,
-            force_password_change = false
-        WHERE id = $2
-      `,
-        [hashed, req.user.id]
-      );
-    } catch (e) {
-      // Fallback: wenn force_password_change-Spalte nicht existiert
-      const msg = String(e?.message || '');
-      const code = String(e?.code || '');
-
-      // Postgres: undefined_column => 42703
-      if (code === '42703' || msg.toLowerCase().includes('force_password_change')) {
-        await pool.query(
-          `
-          UPDATE users
-          SET password = $1
-          WHERE id = $2
-        `,
-          [hashed, req.user.id]
-        );
-      } else {
-        throw e;
-      }
-    }
-
-    return res.json({ ok: true });
-  } catch (err) {
-    console.error('Change-Password-Fehler:', err);
-    return res.status(500).json({ message: 'Serverfehler' });
-  }
-});
-
 // Routes mounten (bestehend + ausgelagert)
 const reklamationenRoutes = require('./routes/reklamationen');
 const stammdatenRoutes = require('./routes/stammdaten');

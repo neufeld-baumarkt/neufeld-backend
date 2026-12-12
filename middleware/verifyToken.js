@@ -1,11 +1,13 @@
 const jwt = require('jsonwebtoken');
 const { FORCE_MODE_ENFORCE, MAX_LEGACY_WINDOW_MS, TOKEN_MODE_DUAL_LEGACY } = require('../lib/productionAuthIntegration');
+const { assertSession, isSessionId } = require('../lib/deviceSessions');
 
 let defaultOptions = null;
 
 function createVerifyToken(options = {}) {
   const jwtSecret = options.jwtSecret || process.env.JWT_SECRET;
   const integration = options.integration || {};
+  const deviceSessions = options.deviceSessions;
   const tokenMode = integration.tokenMode || 'strict';
   const forceMode = integration.forcePasswordChangeMode || FORCE_MODE_ENFORCE;
   const now = options.now || Date.now;
@@ -23,7 +25,7 @@ function createVerifyToken(options = {}) {
       }
       try {
         const decoded = jwt.verify(authHeader.slice(7), jwtSecret, { algorithms: ['HS256'] });
-        const { id, tokenVersion, sessionEpoch } = decoded;
+        const { id, tokenVersion, sessionEpoch, sid } = decoded;
         const isVersioned = Number.isInteger(tokenVersion) && tokenVersion >= 0;
         const issuedAtMs = Number(decoded.iat) * 1000;
         const expiresAtMs = Number(decoded.exp) * 1000;
@@ -38,12 +40,16 @@ function createVerifyToken(options = {}) {
           throw new Error('Invalid token claims');
         }
         const pool = options.pool || require('../db');
-        const loadCurrent = async (queryable, lock = '') => (await queryable.query(
-          `SELECT u.id,u.name,u.role,u.filiale,u.email,u.force_password_change,u.active,u.token_version,
-             c.mode AS runtime_mode,c.session_epoch
+        if (deviceSessions && !isSessionId(sid)) assertSession(null);
+        const loadCurrent = async (queryable, lock = '') => {
+          const includeSession = deviceSessions && !lock;
+          return (await queryable.query(`SELECT u.id,u.name,u.role,u.filiale,u.email,u.force_password_change,u.active,u.token_version,
+             c.mode AS runtime_mode,c.session_epoch${includeSession ? ', to_jsonb(s) AS device_session' : ''}
            FROM public.users u CROSS JOIN core.app_runtime_control c
-           WHERE u.id=$1 AND c.control_key='global' LIMIT 1 ${lock}`, [id]
-        )).rows[0];
+           ${includeSession ? `LEFT JOIN core.auth_device_sessions s ON s.id=$2 AND s.user_id=u.id
+             AND s.token_version=u.token_version AND s.session_epoch=c.session_epoch` : ''}
+           WHERE u.id=$1 AND c.control_key='global' LIMIT 1 ${lock}`, includeSession ? [id, sid] : [id])).rows[0];
+        };
         const current = await loadCurrent(pool);
         const isInvalid = (current) => !current || current.active !== true
             || (isVersioned && Number(current.token_version) !== tokenVersion)
@@ -59,6 +65,10 @@ function createVerifyToken(options = {}) {
           token_version: Number(current.token_version),
           session_epoch: Number(current.session_epoch ?? 0),
         };
+        if (deviceSessions) {
+          req.deviceSession = current.device_session;
+          assertSession(req.deviceSession, now());
+        }
         req.authTokenKind = legacy ? 'legacy' : 'versioned';
         if (forceMode === FORCE_MODE_ENFORCE && req.user.force_password_change && routeOptions.allowForcePasswordChange !== true) {
           return res.status(403).json({ code: 'PASSWORD_CHANGE_REQUIRED', message: 'Passwortänderung erforderlich.' });
@@ -72,10 +82,12 @@ function createVerifyToken(options = {}) {
         }
         req.revalidateAuth = async (client) => {
           const current = await loadCurrent(client, 'FOR SHARE OF u, c');
+          const session = deviceSessions && await deviceSessions.read(sid, req.user, client);
           const invalidSession = () => Object.assign(new Error('Sitzung abgelaufen oder ungültig. Bitte erneut anmelden.'), { statusCode: 401 });
           const assertUnexpired = () => {
             const currentTime = now();
             if (currentTime >= expiresAtMs || (legacy && currentTime > Number(integration.legacyAcceptUntil))) throw invalidSession();
+            if (deviceSessions) assertSession(session, currentTime);
           };
           assertUnexpired();
           if (isInvalid(current)) {
@@ -93,6 +105,9 @@ function createVerifyToken(options = {}) {
         };
         return next();
       } catch (error) {
+        if (error.statusCode === 401 && error.code?.startsWith('SESSION_')) {
+          return res.status(401).json({ code: error.code, message: error.message });
+        }
         if (error.name === 'TokenExpiredError') {
           return res.status(401).json({ message: 'Token abgelaufen. Bitte erneut anmelden.' });
         }
@@ -114,6 +129,7 @@ verifyToken.configureDefault = function configureDefault(options) {
     pool: options.pool,
     jwtSecret: options.jwtSecret,
     integration: options.integration || {},
+    deviceSessions: options.deviceSessions,
   });
 };
 
