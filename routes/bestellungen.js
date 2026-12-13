@@ -19,6 +19,31 @@ const {
 } = require('../lib/orderRules');
 const { resolveCanonicalOrderRecipients } = require('../lib/orderEmailPolicy');
 
+const { bevermannArticleDto, listBevermannArticles, normalizeBevermannArticle, saveBevermannArticle } = require('../lib/bevermannArticleMaster');
+
+function loadBevermannPreview(raw) {
+  if (!raw) return null;
+  try {
+    const input = JSON.parse(raw);
+    if (!Array.isArray(input) || !input.length || new Set(input.map((item) => item?.id)).size !== input.length) {
+      throw new Error('Ungültiger Bevermann-Artikelstamm');
+    }
+    const items = input.map((item) => {
+      if (typeof item?.id !== 'string' || !/^[a-zA-Z0-9-]{1,100}$/.test(item.id)
+        || typeof item.orderable !== 'boolean') throw new Error('Ungültiger Bevermann-Artikel');
+      const article = normalizeBevermannArticle({ ...item, ek_einzel: item.ek_cent / 100 });
+      if (item.orderable && !article.kunden_art_nr) throw new Error('Fehlende Neufeld-Art.-Nr.');
+      return { id: item.id, ...article, orderable: item.orderable };
+    });
+    return { supplier: { id: 'bevermann', code: 'bevermann', name: 'Bevermann', minimum_order_ve: 15, preview_only: true }, items };
+  } catch {
+    console.error('Bevermann-Artikelstamm ist ungültig. Bevermann-Vorschau bleibt deaktiviert.');
+    return null;
+  }
+}
+
+const bevermannArticleMaster = loadBevermannPreview(process.env.BEVERMANN_PREVIEW_ARTICLE_MASTER);
+
 const GLOBAL_ROLES = new Set(['Admin', 'Supervisor', 'Geschäftsführer', 'Manager-1']);
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -359,7 +384,15 @@ router.get('/lieferanten', verifyToken(), async (_req, res) => {
        FROM "order".order_suppliers
        WHERE aktiv=true AND lower(code)<>'chamberlain' ORDER BY name`
     );
-    return res.json({ status: 'ok', count: result.rows.length, items: result.rows });
+    const items = result.rows;
+    if (bevermannArticleMaster) {
+      const { supplier } = bevermannArticleMaster;
+      const index = items.findIndex((item) => normalizeSupplierCode(item.code) === supplier.code);
+      if (index >= 0) items[index] = supplier;
+      else items.push(supplier);
+      items.sort((a, b) => a.name.localeCompare(b.name, 'de'));
+    }
+    return res.json({ status: 'ok', count: items.length, items });
   } catch (error) {
     console.error('GET /api/bestellungen/lieferanten:', error);
     return res.status(500).json({ message: 'Serverfehler' });
@@ -429,6 +462,77 @@ async function handleArticles(req, res, includePrices) {
 
 router.get('/artikel', verifyToken(), (req, res) => handleArticles(req, res, false));
 router.get('/artikel-mit-ek', verifyToken(), (req, res) => handleArticles(req, res, true));
+
+router.get('/bevermann/artikelstamm', verifyToken(), async (req, res) => {
+  if (!bevermannArticleMaster) return res.status(404).json({ message: 'Artikelstamm nicht verfügbar' });
+  try {
+    const canSelectBranch = canReadAllOrders(req.user?.role);
+    const [result, articles] = await Promise.all([
+      db.query(
+        `SELECT name FROM public.filialen
+         WHERE aktiv=true AND ($1::boolean OR name=$2)
+         ORDER BY ${branchOrderSql('name')}`,
+        [canSelectBranch, normalizeText(req.user?.filiale)]
+      ),
+      listBevermannArticles(db, bevermannArticleMaster.items),
+    ]);
+    res.set('Cache-Control', 'no-store');
+    return res.json({
+      supplier: bevermannArticleMaster.supplier,
+      items: articles.filter((article) => article.aktiv).map(bevermannArticleDto),
+      branches: result.rows.map((row) => row.name),
+      canSelectBranch,
+    });
+  } catch (error) {
+    console.error('GET Bevermann-Artikelstamm:', error);
+    return res.status(500).json({ message: 'Bevermann-Artikelstamm konnte nicht geladen werden' });
+  }
+});
+
+router.use('/bevermann/artikelverwaltung', verifyToken(), (req, res, next) => {
+  if (!bevermannArticleMaster) return res.status(404).json({ message: 'Artikelstamm nicht verfügbar' });
+  if (!canManageArticles(req.user?.role)) {
+    return res.status(403).json({ message: 'Artikelstammdaten dürfen nur von Superusern verwaltet werden' });
+  }
+  res.set('Cache-Control', 'no-store');
+  return next();
+});
+
+router.get('/bevermann/artikelverwaltung', async (_req, res) => {
+  try {
+    const articles = await listBevermannArticles(db, bevermannArticleMaster.items);
+    return res.json({ items: articles.map(bevermannArticleDto) });
+  } catch (error) {
+    console.error('GET Bevermann-Artikelverwaltung:', error);
+    return res.status(500).json({ message: 'Artikelstamm konnte nicht geladen werden' });
+  }
+});
+
+async function writeBevermannArticle(req, res, active) {
+  try {
+    const item = await saveBevermannArticle({
+      db,
+      baseline: bevermannArticleMaster.items,
+      id: req.params.id,
+      revision: req.body?.revision,
+      article: req.body?.article,
+      active,
+      user: req.user.name,
+    });
+    return res.status(req.params.id ? 200 : 201).json({ item });
+  } catch (error) {
+    if (error.statusCode) return res.status(error.statusCode).json({ message: error.message });
+    console.error('Bevermann-Artikel speichern:', error);
+    return res.status(500).json({ message: 'Artikel konnte nicht gespeichert werden' });
+  }
+}
+
+router.post('/bevermann/artikelverwaltung', (req, res) => writeBevermannArticle(req, res));
+router.patch('/bevermann/artikelverwaltung/:id', (req, res) => writeBevermannArticle(req, res));
+router.patch('/bevermann/artikelverwaltung/:id/status', (req, res) => {
+  if (typeof req.body?.aktiv !== 'boolean') return res.status(400).json({ message: 'aktiv muss true oder false sein' });
+  return writeBevermannArticle(req, res, req.body.aktiv);
+});
 
 router.get('/artikelverwaltung', verifyToken(), async (req, res) => {
   try {
