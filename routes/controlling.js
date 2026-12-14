@@ -4,6 +4,7 @@ const pool = require('../db');
 const verifyToken = require('../middleware/verifyToken');
 const { streamAlexModule2Changes } = require('../lib/alexModule2LiveSync');
 const { ALEX3_QLIK_METRICS, buildAlex3Month } = require('../lib/alexModule3');
+const { buildTransferReport, renderTransferPdf, renderTransferXlsx } = require('../services/alex2TransferReport');
 const { buildHoreYear } = require('../lib/alexModule4');
 const {
   parseMonth,
@@ -1748,11 +1749,7 @@ router.put('/transfers/classic', verifyToken(), async (req, res) => {
   }
 });
 
-router.get('/v2/transfers', verifyToken(), async (req, res) => {
-  if (!hasAccess(req)) return res.status(403).json({ ok: false, message: 'Zugriff verweigert.' });
-  try {
-    const jahr = parseYear(req.query.jahr);
-    const monat = parseMonth(req.query.monat, 'monat');
+async function loadMonthlyTransfers(jahr, monat, { includeSalesMonth = false } = {}) {
     const result = await pool.query(
       `SELECT t.id, t.provider, t.buchungsdatum, t.betrag, t.referenz, t.status,
               t.decision_note, t.deferred_until, t.decided_at, pt.code AS payment_type,
@@ -1812,17 +1809,27 @@ router.get('/v2/transfers', verifyToken(), async (req, res) => {
        ) carry_candidate ON true
        LEFT JOIN controlling.payment_transfer_match_items mi ON mi.match_id=m.id
        LEFT JOIN controlling.payment_days pd ON pd.id=mi.payment_day_id
-       WHERE EXTRACT(YEAR FROM t.buchungsdatum)::integer=$1
-         AND EXTRACT(MONTH FROM t.buchungsdatum)::integer=$2
-         AND t.deleted_at IS NULL
+       WHERE t.deleted_at IS NULL
+         AND (
+           (EXTRACT(YEAR FROM t.buchungsdatum)::integer=$1
+            AND EXTRACT(MONTH FROM t.buchungsdatum)::integer=$2)
+           OR ($3::boolean AND EXISTS (
+             SELECT 1
+             FROM controlling.payment_transfer_match_items period_item
+             JOIN controlling.payment_days period_day ON period_day.id = period_item.payment_day_id
+             WHERE period_item.match_id = m.id
+               AND period_day.datum >= make_date($1, $2, 1)
+               AND period_day.datum < make_date($1, $2, 1) + INTERVAL '1 month'
+           ))
+         )
        GROUP BY t.id, pt.code, m.id, source_carry.id, source_settlement_transfer.id,
                 settlement_carry.id, settlement_source_transfer.id,
                 carry_candidate.id, carry_candidate.amount_cents,
                 carry_candidate.source_transfer_id, carry_candidate.source_booking_date
        ORDER BY t.provider, t.buchungsdatum DESC, t.created_at DESC`,
-      [jahr, monat]
+      [jahr, monat, includeSalesMonth]
     );
-    return res.json({ ok: true, transfers: result.rows.map((row) => {
+    return result.rows.map((row) => {
       const rawDifferenceCents = row.differenz === null ? null : Math.round(Number(row.differenz) * 100);
       const carrySettled = row.source_carry_status === 'AUSGEGLICHEN' || row.settlement_carry_status === 'AUSGEGLICHEN';
       return {
@@ -1854,9 +1861,37 @@ router.get('/v2/transfers', verifyToken(), async (req, res) => {
           sourceDate: dateOnly(row.carry_suggestion_source_date),
         } : null,
       };
-    }) });
+    });
+}
+
+router.get('/v2/transfers', verifyToken(), async (req, res) => {
+  if (!hasAccess(req)) return res.status(403).json({ ok: false, message: 'Zugriff verweigert.' });
+  try {
+    const jahr = parseYear(req.query.jahr);
+    const monat = parseMonth(req.query.monat, 'monat');
+    return res.json({ ok: true, transfers: await loadMonthlyTransfers(jahr, monat) });
   } catch (error) {
     return routeError(res, error, 'Sammelüberweisungen konnten nicht geladen werden.');
+  }
+});
+
+router.get('/v2/transfer-report/:format', verifyToken(), async (req, res) => {
+  if (!hasAccess(req)) return res.status(403).json({ ok: false, message: 'Zugriff verweigert.' });
+  const { format } = req.params;
+  if (format !== 'pdf' && format !== 'xlsx') {
+    return res.status(400).json({ ok: false, message: 'Exportformat muss PDF oder XLSX sein.' });
+  }
+  try {
+    const year = parseYear(req.query.jahr);
+    const month = parseMonth(req.query.monat, 'monat');
+    const transfers = await loadMonthlyTransfers(year, month, { includeSalesMonth: true });
+    const report = buildTransferReport(year, month, transfers);
+    const file = format === 'pdf' ? await renderTransferPdf(report) : await renderTransferXlsx(report);
+    res.set('Cache-Control', 'no-store');
+    res.attachment(`Alex2-Kartenzahlungen-${year}-${String(month).padStart(2, '0')}.${format}`);
+    return res.send(Buffer.from(file));
+  } catch (error) {
+    return routeError(res, error, 'Der Monatsbericht konnte nicht erstellt werden.');
   }
 });
 
