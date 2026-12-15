@@ -4,6 +4,7 @@ const { importQlikCsv } = require('../lib/qlikImport');
 const { payloadSha256, verifyImportSignature } = require('../lib/qlikImportSignature');
 const { verifyWorkerSignature } = require('../lib/qlikWorkerSignature');
 const { loadStatus, requestJob, claimJob, updateJob } = require('../lib/qlikExportJobs');
+const { mayReviewDailyRevenue } = require('../lib/dailyRevenueChecks');
 const {
   CONTROLLING_ROLES,
   loadDayCloseReconciliation,
@@ -110,7 +111,9 @@ function createQlikImportRouter({ pool, secret, now = () => Date.now(), authenti
         branch: req.query.branch,
         businessDate: req.query.date,
       });
-      return res.json({ ok: true, ...result });
+      const comparisons = mayReviewDailyRevenue(req.user)
+        ? result.comparisons : result.comparisons.filter(comparison => comparison.key !== 'dailyRevenue');
+      return res.json({ ok: true, ...result, comparisons });
     } catch (error) {
       return sendReadError(res, error, 'Qlik-Gegenprüfung konnte nicht geladen werden.');
     }
