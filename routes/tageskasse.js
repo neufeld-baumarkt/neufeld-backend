@@ -30,6 +30,11 @@ const {
 } = require('../lib/dayCloseFinalizePolicy');
 const { saveWorkflowDraftRevision } = require('../lib/workflowDraftPersistence');
 const { dayCloseRollout } = require('../lib/dayCloseRollout');
+const { berlinBusinessDate } = require('../lib/businessDatePolicy');
+const {
+  mayReviewDailyRevenue, assertPlausibleDailyRevenue, loadDailyRevenueCases,
+  lockDailyRevenueCase, saveDailyRevenueCorrection,
+} = require('../lib/dailyRevenueChecks');
 
 const router = express.Router();
 // A complete physical recount can legitimately take longer than ten minutes.
@@ -786,6 +791,7 @@ router.post('/day-close/finalize', async (req, res) => {
       branchId: branch.id, businessDate, userId: req.user.id, revision: req.body?.draftRevision,
       context, metrics: metadata.dailyMetrics,
     });
+    assertPlausibleDailyRevenue(metadata.dailyMetrics);
     let approvals = [];
     if (metadata.workflowVersion === 'v2') {
       const approvalPinIds = metadata.approvalProofTokens.map((token) => verifyPinProof(token, branch.id));
@@ -1024,6 +1030,7 @@ router.get('/business-days/:date', async (req, res) => {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(businessDate)) return res.status(400).json({ message:'Das Datum ist ungültig.' });
     const branch = await resolveBranch(pool, req);
     const result = await pool.query(`SELECT day.final_report,receipt.id AS receipt_id,blind.created_at AS safe_bag_blind_at,
+        correction.revenue_cents,correction.customer_count,correction.average_receipt_cents,
         TO_CHAR(receipt.deposit_date,'YYYY-MM-DD') AS receipt_deposit_date,
         TO_CHAR(receipt.deposit_time,'HH24:MI') AS receipt_deposit_time,
         receipt.transaction_number AS receipt_transaction_number,
@@ -1031,6 +1038,7 @@ router.get('/business-days/:date', async (req, res) => {
         receipt.receipt_total_cents,receipt.confirmed_by_pin_id,
         receipt.confirmed_by_name,receipt.second_confirmed_by_pin_id,receipt.second_confirmed_by_name,receipt.confirmed_at
       FROM core.cash_business_days day
+      LEFT JOIN controlling.final_sales_corrections correction ON correction.business_day_id=day.id
       LEFT JOIN core.cash_deposit_receipt_business_days link ON link.business_day_id=day.id
       LEFT JOIN core.cash_deposit_receipts receipt ON receipt.id=link.receipt_id
       LEFT JOIN core.cash_safe_bag_blind_deposits blind ON blind.business_day_id=day.id AND blind.receipt_id=receipt.id
@@ -1038,6 +1046,10 @@ router.get('/business-days/:date', async (req, res) => {
     if (!result.rows[0]) return res.status(404).json({ message:'Für dieses Datum wurde kein abgeschlossener Tagesbericht gefunden.' });
     const row = result.rows[0];
     const report = enrichFinalReport(row.final_report);
+    if (row.revenue_cents != null) {
+      report.dailyMetrics = { ...report.dailyMetrics, dailyRevenueCents:Number(row.revenue_cents),
+        customerCount:Number(row.customer_count), averageReceiptCents:Number(row.average_receipt_cents) };
+    }
     report.receiptVerified = row.receipt_id != null;
     report.safeBagBlindAt = row.safe_bag_blind_at ?? null;
     report.depositReceipt = row.receipt_id == null ? null : {
@@ -1626,6 +1638,51 @@ router.post('/coin-pickups', async (req, res) => {
 });
 
 const validCashDayId = (value) => /^[1-9][0-9]{0,17}$/.test(String(value));
+
+function requireDailyRevenueReviewer(req, res, next) {
+  if (mayReviewDailyRevenue(req.user)) return next();
+  return res.status(403).json({ message:'Zugriff verweigert.' });
+}
+
+router.get('/daily-revenue-differences', requireDailyRevenueReviewer, async (_req, res) => {
+  try {
+    return res.json({ differences:await loadDailyRevenueCases(pool, berlinBusinessDate()) });
+  } catch (error) {
+    return sendError(res, error, 'Umsatzabweichungen konnten nicht geladen werden.');
+  }
+});
+
+router.put('/daily-revenue-differences/:id', requireDailyRevenueReviewer, async (req, res) => {
+  let client;
+  try {
+    const { id } = req.params;
+    if (!validCashDayId(id)) throw problem('Ungültiger Geschäftstag.');
+    const { revision, dailyRevenueCents, customerCount, averageReceiptCents } = req.body ?? {};
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+    if (typeof revision !== 'string' || !/^[a-f0-9]{64}$/.test(revision) || reason.length < 3 || reason.length > 500) {
+      throw problem('Bitte gib eine Begründung ein und prüfe, ob die Abweichung noch aktuell ist.');
+    }
+    const values = { dailyRevenueCents, customerCount, averageReceiptCents };
+    assertPlausibleDailyRevenue(values);
+    client = await pool.connect();
+    await client.query('BEGIN');
+    const current = await lockDailyRevenueCase(client, id);
+    const assertUnexpired = await req.revalidateAuth(client);
+    if (!current || current.revision !== revision) {
+      throw problem('Die Abweichung hat sich geändert. Bitte öffne den aktuellen Fall erneut.', 409);
+    }
+    if (Object.entries(values).every(([key, value]) => current.values[key] === value)) {
+      throw problem('Bitte ändere mindestens einen Tageswert.');
+    }
+    const difference = await saveDailyRevenueCorrection(client, current, values, reason, req.user.id);
+    assertUnexpired();
+    await client.query('COMMIT');
+    return res.json({ difference });
+  } catch (error) {
+    await client?.query('ROLLBACK').catch(() => {});
+    return sendError(res, error, 'Die Umsatzkorrektur konnte nicht gespeichert werden.');
+  } finally { client?.release(); }
+});
 
 function bankReleaseDay(row) {
   return {
