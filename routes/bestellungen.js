@@ -1,6 +1,7 @@
 'use strict';
 
 const express = require('express');
+const { createHash } = require('node:crypto');
 const { branchOrderSql } = require('../lib/branchOrder');
 const router = express.Router();
 const verifyToken = require('../middleware/verifyToken');
@@ -18,7 +19,6 @@ const {
   supportsMellerudWorkflow,
 } = require('../lib/orderRules');
 const { resolveCanonicalOrderRecipients } = require('../lib/orderEmailPolicy');
-
 const { bevermannArticleDto, listBevermannArticles, normalizeBevermannArticle, saveBevermannArticle } = require('../lib/bevermannArticleMaster');
 
 function loadBevermannPreview(raw) {
@@ -43,6 +43,7 @@ function loadBevermannPreview(raw) {
 }
 
 const bevermannArticleMaster = loadBevermannPreview(process.env.BEVERMANN_PREVIEW_ARTICLE_MASTER);
+const { BEVERMANN_NEIGHBORS, bevermannDeliveryTarget } = require('../lib/bevermannDelivery');
 
 const GLOBAL_ROLES = new Set(['Admin', 'Supervisor', 'Geschäftsführer', 'Manager-1']);
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -224,6 +225,7 @@ async function loadOrderHeader(client, orderId, user, { requireGlobal = false } 
 }
 
 function orderDto(row) {
+  const { submission_fingerprint: _fingerprint, ...splitSnapshot } = row.split_snapshot || {};
   return {
     id: row.id,
     filiale: row.filiale,
@@ -235,7 +237,7 @@ function orderDto(row) {
     read_only: true,
     gesamtsumme_netto: row.gesamtsumme_netto,
     gesamt_ve: row.gesamt_ve,
-    split_snapshot: row.split_snapshot || null,
+    split_snapshot: row.split_snapshot ? splitSnapshot : null,
     pdf_generated_at: row.pdf_generated_at,
     sent_at: row.sent_at,
     dispatch_status: row.dispatch_status,
@@ -269,7 +271,7 @@ function orderDto(row) {
 async function loadOrderDetail(client, orderId, user) {
   const order = await loadOrderHeader(client, orderId, user);
   const positions = await client.query(
-    `SELECT id, article_id, supplier_article_no_snapshot, kunden_art_nr_snapshot,
+    `SELECT id, COALESCE(article_id::text, bevermann_article_id) AS article_id, supplier_article_no_snapshot, kunden_art_nr_snapshot,
             ean_snapshot, name_snapshot, ve_stueck_snapshot,
             ek_einzel_snapshot, ek_pro_karton_snapshot, menge_kartons,
             positionssumme_netto, sort_index_snapshot, created_at
@@ -467,20 +469,46 @@ router.get('/bevermann/artikelstamm', verifyToken(), async (req, res) => {
   if (!bevermannArticleMaster) return res.status(404).json({ message: 'Artikelstamm nicht verfügbar' });
   try {
     const canSelectBranch = canReadAllOrders(req.user?.role);
+    const ownBranch = normalizeText(req.user?.filiale);
     const [result, articles] = await Promise.all([
       db.query(
-        `SELECT name FROM public.filialen
-         WHERE aktiv=true AND ($1::boolean OR name=$2)
-         ORDER BY ${branchOrderSql('name')}`,
-        [canSelectBranch, normalizeText(req.user?.filiale)]
+        `SELECT f.name,
+                CASE WHEN p.id IS NOT NULL THEN json_build_object(
+                  'firma', p.firma, 'strasse', p.strasse, 'ort', p.ort,
+                  'kunden_nr', p.kunden_nr, 'auftrags_nr', p.auftrags_nr,
+                  'gespraechspartner', p.gespraechspartner, 'telefon', p.telefon, 'email', p.email
+                ) END AS profile
+         FROM public.filialen f
+         LEFT JOIN LATERAL (
+           SELECT p.*
+           FROM "order".order_supplier_branch_profiles p
+           JOIN "order".order_suppliers s ON s.id=p.supplier_id
+           WHERE p.filiale=f.name AND p.aktiv=true AND s.aktiv=true AND lower(s.code)='bevermann'
+             AND ($1::boolean OR f.name IN ($2, $3))
+           ORDER BY s.code LIMIT 1
+         ) p ON true
+         WHERE f.aktiv=true
+         ORDER BY ${branchOrderSql('f.name')}`,
+        [canSelectBranch, ownBranch, BEVERMANN_NEIGHBORS.get(ownBranch) ?? null]
       ),
       listBevermannArticles(db, bevermannArticleMaster.items),
     ]);
+    const activeBranches = result.rows.map((row) => row.name);
+    const branches = canSelectBranch ? activeBranches : activeBranches.filter((name) => name === ownBranch);
+    const deliveryPartners = Object.fromEntries(branches.flatMap((name) => {
+      const neighbor = BEVERMANN_NEIGHBORS.get(name);
+      return activeBranches.includes(neighbor) ? [[name, neighbor]] : [];
+    }));
     res.set('Cache-Control', 'no-store');
     return res.json({
       supplier: bevermannArticleMaster.supplier,
       items: articles.filter((article) => article.aktiv).map(bevermannArticleDto),
-      branches: result.rows.map((row) => row.name),
+      branches,
+      splitBranches: branches.length ? activeBranches : [],
+      branchProfiles: branches.length ? Object.fromEntries(
+        result.rows.filter((row) => row.profile).map((row) => [row.name, row.profile])
+      ) : {},
+      deliveryPartners,
       canSelectBranch,
     });
   } catch (error) {
@@ -812,7 +840,10 @@ router.get('/', verifyToken(), async (req, res) => {
 
 router.get('/:id/pdf', verifyToken(), async (req, res) => {
   try {
-    await loadOrderHeader(db, req.params.id, req.user, { requireGlobal: true });
+    const order = await loadOrderHeader(db, req.params.id, req.user, { requireGlobal: true });
+    if (!supportsMellerudWorkflow({ code: order.supplier_code, formular_typ: order.supplier_formular_typ })) {
+      return res.status(409).json({ message: 'Für diesen Lieferanten ist kein Bestell-PDF verfügbar' });
+    }
     const pdf = await generateMellerudOrderPdf(req.params.id);
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('Content-Disposition', `attachment; filename="Bestellung_${req.params.id}.pdf"`);
@@ -825,7 +856,10 @@ router.get('/:id/pdf', verifyToken(), async (req, res) => {
 
 router.post('/:id/resend', verifyToken(), async (req, res) => {
   try {
-    await loadOrderHeader(db, req.params.id, req.user, { requireGlobal: true });
+    const order = await loadOrderHeader(db, req.params.id, req.user, { requireGlobal: true });
+    if (!supportsMellerudWorkflow({ code: order.supplier_code, formular_typ: order.supplier_formular_typ })) {
+      return res.status(409).json({ message: 'Für diesen Lieferanten ist kein Versand verfügbar' });
+    }
     const delivery = await dispatchOrder(req.params.id);
     return res.status(delivery.status === 'failed' ? 502 : 200).json({
       status: delivery.status,
@@ -840,8 +874,9 @@ router.post('/:id/resend', verifyToken(), async (req, res) => {
 router.get('/:id', verifyToken(), async (req, res) => {
   try {
     const detail = await loadOrderDetail(db, req.params.id, req.user);
+    const canDispatch = canReadAllOrders(req.user?.role) && supportsMellerudWorkflow(detail.supplier);
     return res.json({ status: 'ok', order: detail,
-      permissions: { canDownloadPdf: canReadAllOrders(req.user?.role), canResend: canReadAllOrders(req.user?.role) } });
+      permissions: { canDownloadPdf: canDispatch, canResend: canDispatch } });
   } catch (error) {
     console.error('GET /api/bestellungen/:id:', error);
     return res.status(error.statusCode || 500).json({ message: error.statusCode ? error.message : 'Serverfehler' });
@@ -855,37 +890,74 @@ router.post('/', verifyToken(), async (req, res) => {
     if (!order || typeof order !== 'object') return res.status(400).json({ message: 'order fehlt oder ist ungültig' });
     const supplierCode = normalizeSupplierCode(order.supplier);
     if (!supplierCode) return res.status(400).json({ message: 'order.supplier fehlt oder ist ungültig' });
+    const isBevermann = supplierCode === 'bevermann';
+    if (isBevermann && !bevermannArticleMaster) {
+      return res.status(409).json({ message: 'Bevermann-Budgetbuchung ist derzeit nicht verfügbar' });
+    }
     if (!isValidIsoDate(order.bestelldatum)) return res.status(400).json({ message: 'order.bestelldatum ist ungültig (YYYY-MM-DD)' });
     if (!Array.isArray(order.positionen) || order.positionen.length === 0) return res.status(400).json({ message: 'order.positionen fehlen oder sind leer' });
     if (!normalizeText(req.user?.name)) return res.status(400).json({ message: 'Benutzername im Token fehlt' });
-    const requestedArticleIds = order.positionen.map((item, index) => ensureUuid(item?.articleId, `order.positionen[${index}].articleId`));
+    const requestedArticleIds = isBevermann ? [] : order.positionen.map(
+      (item, index) => ensureUuid(item?.articleId, `order.positionen[${index}].articleId`)
+    );
     const effectiveFiliale = requestedBranchForUser(req.user, order.filiale);
     if (!effectiveFiliale) return res.status(400).json({ message: 'Keine zulässige Bestellfiliale vorhanden' });
+    if (isBevermann && normalizeText(order.filiale) !== effectiveFiliale) {
+      return res.status(403).json({ message: 'Die Bestellfiliale ist nicht zulässig' });
+    }
+    const submissionId = isBevermann ? ensureUuid(order.submission_id, 'Bevermann-Buchungsvorgang') : null;
+    const fingerprint = isBevermann ? createHash('sha256').update(JSON.stringify(order)).digest('hex') : null;
 
     client = await db.connect();
     await client.query('BEGIN');
+    if (isBevermann) {
+      await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`order.bevermann.${submissionId.toLowerCase()}`]);
+      const { rows: [existing] } = await client.query(
+        `SELECT ordered_by_name, filiale, split_snapshot FROM "order".order_orders WHERE id=$1`,
+        [submissionId]
+      );
+      if (existing) {
+        if (existing.ordered_by_name !== req.user.name || existing.filiale !== effectiveFiliale
+          || existing.split_snapshot?.submission_fingerprint !== fingerprint) {
+          throw Object.assign(new Error('Der Buchungsvorgang wurde bereits anderweitig verwendet'), { statusCode: 409 });
+        }
+        const saved = await loadOrderDetail(client, submissionId, req.user);
+        await client.query('COMMIT');
+        return res.status(200).json({ status: 'ok', order: saved, meta: { budgetBookingCreated: true, replayed: true } });
+      }
+    }
     const supplierResult = await client.query(
       `SELECT id, name, code, formular_typ, order_email, minimum_order_ve
-       FROM "order".order_suppliers WHERE lower(code)=lower($1) AND aktiv=true LIMIT 1`,
+       FROM "order".order_suppliers WHERE lower(code)=lower($1) AND aktiv=true ORDER BY code LIMIT 1`,
       [supplierCode]
     );
     if (supplierResult.rows.length === 0) { const error = new Error('Lieferant nicht gefunden oder inaktiv'); error.statusCode = 404; throw error; }
     const supplier = supplierResult.rows[0];
-    if (!supportsMellerudWorkflow(supplier)) {
+    if (!isBevermann && !supportsMellerudWorkflow(supplier)) {
       const error = new Error('Für diesen Lieferanten ist noch kein verbindlicher Bestellworkflow verfügbar'); error.statusCode = 409; throw error;
     }
     const branchesResult = await client.query('SELECT name FROM public.filialen WHERE aktiv=true ORDER BY name');
     const activeBranches = branchesResult.rows.map((row) => row.name);
-    const profileResult = await client.query(
-      `SELECT filiale, firma, strasse, ort, kunden_nr, auftrags_nr,
-              gespraechspartner, telefon, email
-       FROM "order".order_supplier_branch_profiles
-       WHERE supplier_id=$1 AND filiale=$2 AND aktiv=true LIMIT 1`,
-      [supplier.id, effectiveFiliale]
-    );
-    if (profileResult.rows.length === 0) { const error = new Error(`Kein aktives Filialprofil für ${effectiveFiliale} vorhanden`); error.statusCode = 409; throw error; }
-    const profile = profileResult.rows[0];
-    const articlesResult = await client.query(
+    const loadProfile = async (filiale) => {
+      const { rows: [profile] } = await client.query(
+        `SELECT filiale, firma, strasse, ort, kunden_nr, auftrags_nr,
+                gespraechspartner, telefon, email
+         FROM "order".order_supplier_branch_profiles
+         WHERE supplier_id=$1 AND filiale=$2 AND aktiv=true LIMIT 1`,
+        [supplier.id, filiale]
+      );
+      if (!profile || (isBevermann && !['firma', 'strasse', 'ort'].every((field) => normalizeText(profile[field])))) {
+        throw Object.assign(new Error(`Kein vollständiges aktives Filialprofil für ${filiale} vorhanden`), { statusCode: 409 });
+      }
+      return profile;
+    };
+    const profile = await loadProfile(effectiveFiliale);
+    if (isBevermann) {
+      await client.query("SELECT pg_advisory_xact_lock_shared(hashtext('order.bevermann_article_master'))");
+    }
+    const articles = isBevermann
+      ? (await listBevermannArticles(client, bevermannArticleMaster.items)).filter((article) => article.aktiv).map(bevermannArticleDto)
+      : (await client.query(
       `SELECT a.id, a.supplier_article_no, a.kunden_art_nr, a.ean, a.name,
               a.ve_stueck, a.sort_index, p.ek_einzel, p.ek_pro_karton
        FROM "order".order_supplier_articles a
@@ -897,31 +969,43 @@ router.post('/', verifyToken(), async (req, res) => {
        ) p ON true
        WHERE a.id=ANY($1::uuid[]) AND a.supplier_id=$3 AND a.aktiv=true`,
       [requestedArticleIds, order.bestelldatum, supplier.id]
-    );
+    )).rows;
     const plan = calculateOrderPlan({
-      articles: articlesResult.rows,
+      articles,
       requestedPositions: order.positionen,
       splitDetails: order.split_details,
       sourceFiliale: effectiveFiliale,
       validBranches: activeBranches,
-      minimumOrderVe: supplier.minimum_order_ve,
+      minimumOrderVe: isBevermann ? bevermannArticleMaster.supplier.minimum_order_ve : supplier.minimum_order_ve,
     });
+    if (isBevermann) {
+      for (const [index, { article }] of plan.positions.entries()) {
+        const reviewed = order.positionen[index];
+        if (reviewed.revision !== article.revision || reviewed.ve_stueck !== article.ve_stueck || reviewed.ek_cent !== article.ek_cent) {
+          throw Object.assign(new Error('Der Bevermann-Artikelstamm wurde geändert. Bitte Bestellung neu öffnen und Preise prüfen.'), { statusCode: 409 });
+        }
+      }
+      const target = bevermannDeliveryTarget(plan, order.delivery_mode);
+      plan.splitSnapshot.delivery = { mode: order.delivery_mode, profiles: target ? [profile, await loadProfile(target)] : [profile] };
+      plan.splitSnapshot.submission_fingerprint = fingerprint;
+    }
     const orderResult = await client.query(
       `INSERT INTO "order".order_orders (
-         supplier_id, filiale, ordered_by_name, bestelldatum, status,
+         id, supplier_id, filiale, ordered_by_name, bestelldatum, status,
          gesamtsumme_netto, gesamt_ve, budget_booking_id, split_snapshot,
          supplier_formular_typ_snapshot, firma_snapshot, kunden_nr_snapshot,
          strasse_snapshot, ort_snapshot, auftrags_nr_snapshot,
          gespraechspartner_snapshot, telefon_snapshot, email_snapshot,
          dispatch_status, dispatch_mode
-       ) VALUES ($1,$2,$3,$4::date,'saved',$5,$6,NULL,$7::jsonb,$8,$9,$10,$11,$12,$13,$14,$15,$16,'pending',$17)
+       ) VALUES (COALESCE($19::uuid,gen_random_uuid()),$1,$2,$3,$4::date,'saved',$5,$6,NULL,$7::jsonb,$8,$9,$10,$11,$12,$13,$14,$15,$16,$18,$17)
        RETURNING *`,
       [
         supplier.id, plan.sourceFiliale, req.user.name, order.bestelldatum,
         plan.totalNet, plan.totalVe, JSON.stringify(plan.splitSnapshot), supplier.formular_typ,
         profile.firma, profile.kunden_nr, profile.strasse, profile.ort,
         profile.auftrags_nr, profile.gespraechspartner, profile.telefon, profile.email,
-        normalizeText(process.env.ORDER_DISPATCH_MODE).toLowerCase() === 'final' ? 'final' : 'light',
+        !isBevermann && normalizeText(process.env.ORDER_DISPATCH_MODE).toLowerCase() === 'final' ? 'final' : 'light',
+        isBevermann ? 'blocked' : 'pending', submissionId,
       ]
     );
     const createdOrder = orderResult.rows[0];
@@ -930,28 +1014,29 @@ router.post('/', verifyToken(), async (req, res) => {
       const article = item.article;
       const position = await client.query(
         `INSERT INTO "order".order_order_positions (
-           order_id, article_id, supplier_article_no_snapshot, kunden_art_nr_snapshot,
+           order_id, article_id, bevermann_article_id, supplier_article_no_snapshot, kunden_art_nr_snapshot,
            ean_snapshot, name_snapshot, ve_stueck_snapshot, ek_einzel_snapshot,
            ek_pro_karton_snapshot, menge_kartons, positionssumme_netto, sort_index_snapshot
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING *`,
+         ) VALUES ($1,$2,$13,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING *`,
         [
-          createdOrder.id, article.id, article.supplier_article_no, article.kunden_art_nr,
+          createdOrder.id, isBevermann ? null : article.id, article.supplier_article_no, article.kunden_art_nr,
           article.ean, article.name, item.veSize,
           centsToMoney(item.pricePerVeCents) / item.veSize,
           centsToMoney(item.pricePerVeCents), item.quantityVe,
-          centsToMoney(item.totalCents), article.sort_index,
+          centsToMoney(item.totalCents), article.sort_index, isBevermann ? article.id : null,
         ]
       );
       createdPositions.push(position.rows[0]);
     }
     const { jahr, kw } = await resolveBudgetYearWeek(client, order.bestelldatum);
-    const sourceWeekBudgetId = await ensureWeekBudget(client, plan.sourceFiliale, jahr, kw);
+    const weekBudgets = new Map();
+    for (const branch of [plan.sourceFiliale, ...plan.budgetSplits.map((split) => split.filiale)].sort()) {
+      weekBudgets.set(branch, await ensureWeekBudget(client, branch, jahr, kw));
+    }
+    const sourceWeekBudgetId = weekBudgets.get(plan.sourceFiliale);
     let budgetBookingId;
     if (plan.budgetSplits.length > 0) {
-      const resolvedSplits = [];
-      for (const split of plan.budgetSplits) {
-        resolvedSplits.push({ target_week_budget_id: await ensureWeekBudget(client, split.filiale, jahr, kw), betrag: split.betrag });
-      }
+      const resolvedSplits = plan.budgetSplits.map((split) => ({ target_week_budget_id: weekBudgets.get(split.filiale), betrag: split.betrag }));
       const splitResult = await client.query(
         'SELECT budget.create_split_booking($1::jsonb,$2::text) AS result',
         [JSON.stringify({ source_week_budget_id: sourceWeekBudgetId, gesamtbetrag: plan.totalNet,
@@ -967,6 +1052,16 @@ router.post('/', verifyToken(), async (req, res) => {
         [sourceWeekBudgetId, order.bestelldatum, plan.totalNet, supplier.name, req.user.name]
       );
       budgetBookingId = booking.rows[0].id;
+    }
+    if (isBevermann) {
+      const saved = await loadOrderDetail(client, createdOrder.id, req.user);
+      const assertUnexpired = await req.revalidateAuth?.(client);
+      assertUnexpired?.();
+      await client.query('COMMIT');
+      return res.status(201).json({
+        status: 'ok', order: saved, delivery: { status: 'blocked' },
+        meta: { budgetBookingCreated: true, budgetBookingId, orderBudgetLinked: false, readOnly: true },
+      });
     }
     await client.query('COMMIT');
     client.release();
