@@ -18,8 +18,13 @@ const {
   normalizeSupplierCode,
   supportsMellerudWorkflow,
 } = require('../lib/orderRules');
-const { resolveCanonicalOrderRecipients } = require('../lib/orderEmailPolicy');
-const { bevermannArticleDto, listBevermannArticles, normalizeBevermannArticle, saveBevermannArticle } = require('../lib/bevermannArticleMaster');
+const { ORDER_EMAILS, resolveCanonicalOrderRecipients } = require('../lib/orderEmailPolicy');
+const { bevermannArticleDto, listBevermannArticles, normalizeBevermannArticle, saveBevermannArticle, saveBevermannPrices } = require('../lib/bevermannArticleMaster');
+const { previewBevermannPrices } = require('../lib/bevermannPriceImport');
+
+const { BEVERMANN_NEIGHBORS, BEVERMANN_MINIMUM_PALLETS, BEVERMANN_LARGE_ORDER_PALLETS,
+  BEVERMANN_SECOND_STOP_CENTS, BEVERMANN_UNLOADING_CENTS, bevermannDeliveryTarget, bevermannPriceGroup,
+  bevermannArticleForPriceGroup, addBevermannDeliveryCosts } = require('../lib/bevermannDelivery');
 
 function loadBevermannPreview(raw) {
   if (!raw) return null;
@@ -31,11 +36,13 @@ function loadBevermannPreview(raw) {
     const items = input.map((item) => {
       if (typeof item?.id !== 'string' || !/^[a-zA-Z0-9-]{1,100}$/.test(item.id)
         || typeof item.orderable !== 'boolean') throw new Error('Ungültiger Bevermann-Artikel');
-      const article = normalizeBevermannArticle({ ...item, ek_einzel: item.ek_cent / 100 });
+      const article = normalizeBevermannArticle({ ...item, ek_einzel: item.ek_cent / 100, ...(item.ek_10_cent != null ? { ek_10_einzel: item.ek_10_cent / 100 } : {}) });
       if (item.orderable && !article.kunden_art_nr) throw new Error('Fehlende Neufeld-Art.-Nr.');
       return { id: item.id, ...article, orderable: item.orderable };
     });
-    return { supplier: { id: 'bevermann', code: 'bevermann', name: 'Bevermann', minimum_order_ve: 15, preview_only: true }, items };
+    return { supplier: { id: 'bevermann', code: 'bevermann', name: 'Bevermann', minimum_order_ve: BEVERMANN_MINIMUM_PALLETS, preview_only: true,
+      order_email: ORDER_EMAILS.bevermannSupplier,
+      availability_contact: { name: 'Kerstin Olgemöller', email: 'K.Olgemöller@bevermann-handel.de' } }, items };
   } catch {
     console.error('Bevermann-Artikelstamm ist ungültig. Bevermann-Vorschau bleibt deaktiviert.');
     return null;
@@ -43,7 +50,6 @@ function loadBevermannPreview(raw) {
 }
 
 const bevermannArticleMaster = loadBevermannPreview(process.env.BEVERMANN_PREVIEW_ARTICLE_MASTER);
-const { BEVERMANN_NEIGHBORS, bevermannDeliveryTarget } = require('../lib/bevermannDelivery');
 
 const GLOBAL_ROLES = new Set(['Admin', 'Supervisor', 'Geschäftsführer', 'Manager-1']);
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -301,6 +307,7 @@ async function resolveDispatchRecipients(client, order, mode, env) {
     branch: order.filiale,
     storedBranchEmail: branchEmail,
     storedSupplierEmail: order.supplier_order_email,
+    supplierCode: order.supplier_code,
     configuredSupervisorEmail: supervisorEmail,
   });
 }
@@ -502,6 +509,8 @@ router.get('/bevermann/artikelstamm', verifyToken(), async (req, res) => {
     res.set('Cache-Control', 'no-store');
     return res.json({
       supplier: bevermannArticleMaster.supplier,
+      pricing: { minimumPallets: BEVERMANN_MINIMUM_PALLETS, largeOrderPallets: BEVERMANN_LARGE_ORDER_PALLETS,
+        secondStopCents: BEVERMANN_SECOND_STOP_CENTS, unloadingHelpCents: BEVERMANN_UNLOADING_CENTS },
       items: articles.filter((article) => article.aktiv).map(bevermannArticleDto),
       branches,
       splitBranches: branches.length ? activeBranches : [],
@@ -533,6 +542,26 @@ router.get('/bevermann/artikelverwaltung', async (_req, res) => {
   } catch (error) {
     console.error('GET Bevermann-Artikelverwaltung:', error);
     return res.status(500).json({ message: 'Artikelstamm konnte nicht geladen werden' });
+  }
+});
+
+router.post('/bevermann/artikelverwaltung/preise/vorschau', async (req, res) => {
+  try {
+    const articles = await listBevermannArticles(db, bevermannArticleMaster.items);
+    return res.json(await previewBevermannPrices(req.body?.xlsx, articles));
+  } catch (error) {
+    return res.status(400).json({ message: error.message });
+  }
+});
+
+router.patch('/bevermann/artikelverwaltung/preise', async (req, res) => {
+  try {
+    const items = await saveBevermannPrices({ db, baseline: bevermannArticleMaster.items, updates: req.body?.updates, user: req.user.name });
+    return res.json({ items });
+  } catch (error) {
+    if (error.statusCode) return res.status(error.statusCode).json({ message: error.message });
+    console.error('Bevermann-Preisgruppen speichern:', error);
+    return res.status(500).json({ message: 'Preisgruppen konnten nicht gespeichert werden' });
   }
 });
 
@@ -955,8 +984,13 @@ router.post('/', verifyToken(), async (req, res) => {
     if (isBevermann) {
       await client.query("SELECT pg_advisory_xact_lock_shared(hashtext('order.bevermann_article_master'))");
     }
+    const priceGroup = isBevermann ? bevermannPriceGroup(order.positionen) : null;
+    if (isBevermann && order.price_group !== undefined && order.price_group !== priceGroup) {
+      throw Object.assign(new Error('Die Preisgruppe hat sich geändert. Bitte Bestellung und Preise erneut prüfen.'), { statusCode: 409 });
+    }
     const articles = isBevermann
-      ? (await listBevermannArticles(client, bevermannArticleMaster.items)).filter((article) => article.aktiv).map(bevermannArticleDto)
+      ? (await listBevermannArticles(client, bevermannArticleMaster.items)).filter((article) => article.aktiv)
+        .map(bevermannArticleDto).map((article) => bevermannArticleForPriceGroup(article, priceGroup)).filter(Boolean)
       : (await client.query(
       `SELECT a.id, a.supplier_article_no, a.kunden_art_nr, a.ean, a.name,
               a.ve_stueck, a.sort_index, p.ek_einzel, p.ek_pro_karton
@@ -970,13 +1004,13 @@ router.post('/', verifyToken(), async (req, res) => {
        WHERE a.id=ANY($1::uuid[]) AND a.supplier_id=$3 AND a.aktiv=true`,
       [requestedArticleIds, order.bestelldatum, supplier.id]
     )).rows;
-    const plan = calculateOrderPlan({
+    let plan = calculateOrderPlan({
       articles,
       requestedPositions: order.positionen,
       splitDetails: order.split_details,
       sourceFiliale: effectiveFiliale,
       validBranches: activeBranches,
-      minimumOrderVe: isBevermann ? bevermannArticleMaster.supplier.minimum_order_ve : supplier.minimum_order_ve,
+      minimumOrderVe: isBevermann ? BEVERMANN_MINIMUM_PALLETS : supplier.minimum_order_ve,
     });
     if (isBevermann) {
       for (const [index, { article }] of plan.positions.entries()) {
@@ -986,7 +1020,9 @@ router.post('/', verifyToken(), async (req, res) => {
         }
       }
       const target = bevermannDeliveryTarget(plan, order.delivery_mode);
-      plan.splitSnapshot.delivery = { mode: order.delivery_mode, profiles: target ? [profile, await loadProfile(target)] : [profile] };
+      plan = addBevermannDeliveryCosts(plan, { secondStop: Boolean(target), unloadingHelp: order.unloading_help });
+      plan.splitSnapshot.delivery = { mode: order.delivery_mode, profiles: target ? [profile, await loadProfile(target)] : [profile],
+        priceGroup, goodsCents: plan.goodsCents, fees: plan.fees };
       plan.splitSnapshot.submission_fingerprint = fingerprint;
     }
     const orderResult = await client.query(
