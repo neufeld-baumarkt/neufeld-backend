@@ -18,6 +18,7 @@ const { branchOrderSql } = require('../lib/branchOrder');
 // - Saldo wird serverseitig über cashflow.kategorien.typ berechnet
 
 const express = require('express');
+const { getIsoWeeksInYear } = require('../lib/isoCalendar');
 const crypto = require('crypto');
 const router = express.Router();
 
@@ -135,7 +136,7 @@ function parseJahrParam(req, res) {
   return jahr;
 }
 
-function parseBisKwParam(req, res) {
+function parseBisKwParam(req, res, jahr) {
   if (
     req.query?.bisKw === undefined ||
     req.query?.bisKw === null ||
@@ -146,7 +147,7 @@ function parseBisKwParam(req, res) {
 
   const bisKw = Number(req.query.bisKw);
 
-  if (!Number.isInteger(bisKw) || bisKw < 1 || bisKw > 53) {
+  if (!Number.isInteger(bisKw) || bisKw < 1 || bisKw > getIsoWeeksInYear(jahr)) {
     res.status(400).json({
       message: 'Ungültige bisKw. Erwartet wird z. B. &bisKw=18',
     });
@@ -1475,7 +1476,7 @@ router.get('/jahresuebersicht', verifyToken(), requireCashflowAccess, async (req
   const jahr = parseJahrParam(req, res);
   if (jahr === null) return;
 
-  const bisKw = parseBisKwParam(req, res);
+  const bisKw = parseBisKwParam(req, res, jahr);
   if (bisKw === false) return;
 
   try {
@@ -1507,7 +1508,7 @@ router.get('/jahresuebersicht', verifyToken(), requireCashflowAccess, async (req
       params
     );
 
-    const maxKw = bisKw || 53;
+    const maxKw = bisKw || getIsoWeeksInYear(jahr);
 
     const alleWochen = Array.from({ length: maxKw }, (_, index) => ({
       jahr,
@@ -1545,7 +1546,7 @@ router.get('/jahresuebersicht', verifyToken(), requireCashflowAccess, async (req
 router.get('/bab-tagesberichte', verifyToken(), requireCashflowAccess, async (req, res) => {
   const jahr = parseJahrParam(req, res);
   if (jahr === null) return;
-  const bisKw = parseBisKwParam(req, res);
+  const bisKw = parseBisKwParam(req, res, jahr);
   if (bisKw === false) return;
 
   try {
@@ -1588,7 +1589,7 @@ router.get('/buchungen', verifyToken(), requireCashflowAccess, async (req, res) 
   const jahr = parseJahrParam(req, res);
   if (jahr === null) return;
 
-  const bisKw = parseBisKwParam(req, res);
+  const bisKw = parseBisKwParam(req, res, jahr);
   if (bisKw === false) return;
 
   try {
@@ -1664,7 +1665,7 @@ router.get('/kategorien', verifyToken(), requireCashflowAccess, async (req, res)
   const jahr = parseJahrParam(req, res);
   if (jahr === null) return;
 
-  const bisKw = parseBisKwParam(req, res);
+  const bisKw = parseBisKwParam(req, res, jahr);
   if (bisKw === false) return;
 
   try {
@@ -1736,7 +1737,7 @@ router.get('/kpis', verifyToken(), requireCashflowAccess, async (req, res) => {
   const jahr = parseJahrParam(req, res);
   if (jahr === null) return;
 
-  const bisKw = parseBisKwParam(req, res);
+  const bisKw = parseBisKwParam(req, res, jahr);
   if (bisKw === false) return;
 
   try {
