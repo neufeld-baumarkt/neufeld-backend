@@ -23,7 +23,7 @@ const { runEuroControlImportMigration } = require('./lib/runEuroControlImportMig
 const { backfillEuroControlQlikProjections } = require('./lib/eurocontrolImport');
 const { startAlexModule1RetryWorker } = require('./lib/alexModule1RetryWorker');
 const { runAlexModule2StartupMaintenance } = require('./lib/alexModule2StartupMaintenance');
-const { ALLOWED_CORS_HEADERS } = require('./lib/corsPolicy');
+const { ALLOWED_CORS_HEADERS, isAcceptanceOrigin } = require('./lib/corsPolicy');
 
 // ✅ FINAL: JWT_SECRET kommt ausschließlich aus ENV (Render)
 const JWT_SECRET = process.env.JWT_SECRET;
@@ -53,7 +53,7 @@ const corsOptions = {
     // Requests ohne Origin (z.B. curl/Postman/Server-to-Server) zulassen
     if (!origin) return callback(null, true);
 
-    if (ALLOWED_ORIGINS.has(origin)) return callback(null, true);
+    if (ALLOWED_ORIGINS.has(origin) || isAcceptanceOrigin(origin)) return callback(null, true);
 
     // Nicht erlaubte Origins: CORS Header werden nicht gesetzt -> Browser blockt
     return callback(null, false);
